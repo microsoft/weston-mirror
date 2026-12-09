@@ -983,8 +983,11 @@ weston_desktop_xdg_toplevel_state_compare(struct weston_desktop_xdg_toplevel *to
 		return false;
 
 	if (wl_list_empty(&toplevel->base.configure_list)) {
-		/* Last configure is actually the current state, just use it */
-		configured.state = toplevel->current.state;
+		/* The client has acked the last configure. Compare with the
+		 * state it acked (next), not the one it last committed
+		 * (current): a client may ack without committing, and current
+		 * then stays stale, which would suppress a needed configure. */
+		configured.state = toplevel->next.state;
 		configured.size.width = toplevel->base.surface->width;
 		configured.size.height = toplevel->base.surface->height;
 	} else {
