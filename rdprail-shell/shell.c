@@ -4451,8 +4451,18 @@ handle_output_destroy(struct wl_listener *listener, void *data)
 	struct shell_output *output_listener =
 		container_of(listener, struct shell_output, destroy_listener);
 	struct desktop_shell *shell = output_listener->shell;
+	struct weston_view *view;
 
 	shell_for_each_layer(shell, shell_output_changed_move_layer, NULL);
+
+	/* Minimized views are not in compositor->view_list, so the compositor
+	 * does not reassign their output when one is destroyed. Move them and
+	 * update their transform, which reassigns the output, so that the
+	 * surface does not keep pointing at the destroyed output. */
+	wl_list_for_each(view, &shell->minimized_layer.view_list.link, layer_link.link) {
+		shell_reposition_view_on_output_change(view);
+		weston_view_update_transform(view);
+	}
 
 	wl_list_remove(&output_listener->destroy_listener.link);
 	wl_list_remove(&output_listener->link);
@@ -4910,6 +4920,25 @@ shell_backend_get_window_geometry(struct weston_surface *surface, struct weston_
 	}
 }
 
+static void
+shell_backend_for_each_minimized_surface(void *shell_context,
+					 void (*fn)(struct weston_surface *surface, void *data),
+					 void *data)
+{
+	struct desktop_shell *shell = shell_context;
+	struct weston_view *view;
+	struct shell_surface *shsurf;
+
+	/* The minimized layer also holds child views moved there with their
+	 * parent (popups, transient X11 windows); report only the windows the
+	 * shell itself can restore. */
+	wl_list_for_each(view, &shell->minimized_layer.view_list.link, layer_link.link) {
+		shsurf = get_shell_surface(view->surface);
+		if (shsurf && shsurf->view == view)
+			fn(view->surface, data);
+	}
+}
+
 static const struct weston_rdprail_shell_api rdprail_shell_api = {
 	.request_window_restore = shell_backend_request_window_restore,
 	.request_window_minimize = shell_backend_request_window_minimize,
@@ -4926,6 +4955,7 @@ static const struct weston_rdprail_shell_api rdprail_shell_api = {
 	.request_launch_shell_process = shell_backend_launch_shell_process,
 	.get_window_geometry = shell_backend_get_window_geometry,
 	.request_window_minmax_info = shell_send_minmax_info,
+	.for_each_minimized_surface = shell_backend_for_each_minimized_surface,
 };
 
 WL_EXPORT int

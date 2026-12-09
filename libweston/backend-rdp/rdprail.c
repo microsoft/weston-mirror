@@ -3616,6 +3616,64 @@ rdp_rail_notify_window_zorder_change(struct weston_compositor *compositor)
 	peer_ctx->is_window_zorder_dirty = true;
 }
 
+/* Create the RDP window for a surface that has none (and for its subsurfaces).
+ * Returns true if window creation was attempted. */
+static bool
+rdp_rail_sync_surface(struct rdp_backend *b, struct weston_surface *surface)
+{
+	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
+	struct weston_surface_rail_state *rail_state = surface->backend_state;
+	struct weston_subsurface *sub;
+
+	if (rail_state && rail_state->window_id != 0)
+		return false;
+
+	rdp_rail_create_window(NULL, surface);
+	rail_state = surface->backend_state;
+	if (rail_state && rail_state->window_id) {
+		if (api && api->request_window_icon)
+			api->request_window_icon(surface);
+		wl_list_for_each_reverse(sub, &surface->subsurface_list, parent_link) {
+			struct weston_surface_rail_state *sub_rail_state = sub->surface->backend_state;
+			if (sub->surface == surface)
+				continue;
+			if (!sub_rail_state || sub_rail_state->window_id == 0)
+				rdp_rail_create_window(NULL, sub->surface);
+		}
+	}
+	return true;
+}
+
+struct rdp_rail_sync_minimized_data {
+	struct rdp_backend *b;
+	bool any_window_created;
+};
+
+static void
+rdp_rail_sync_minimized_surface(struct weston_surface *surface, void *data)
+{
+	struct rdp_rail_sync_minimized_data *sync = data;
+	const struct weston_rdprail_shell_api *api = sync->b->rdprail_shell_api;
+	struct weston_surface_rail_state *rail_state;
+
+	if (!rdp_rail_sync_surface(sync->b, surface))
+		return;
+	sync->any_window_created = true;
+
+	rail_state = surface->backend_state;
+	if (!rail_state || !rail_state->window_id)
+		return;
+
+	/* The window is created hidden; show it minimized, so that it gets a
+	 * taskbar button and the client can restore it. */
+	rail_state->showState_requested = RDP_WINDOW_SHOW_MINIMIZED;
+
+	/* Min/max info is otherwise sent only when a window goes from hidden to
+	 * shown, which a window restored from minimized does not do. */
+	if (api && api->request_window_minmax_info)
+		api->request_window_minmax_info(surface);
+}
+
 void
 rdp_rail_sync_window_status(freerdp_peer *client)
 {
@@ -3708,26 +3766,20 @@ rdp_rail_sync_window_status(freerdp_peer *client)
 	peer_ctx->activationRailCompleted = true;
 
 	wl_list_for_each_reverse(view, &b->compositor->view_list, link) {
-		struct weston_surface *surface = view->surface;
-		struct weston_subsurface *sub;
-		struct weston_surface_rail_state *rail_state = surface->backend_state;
-
-		if (!rail_state || rail_state->window_id == 0) {
-			rdp_rail_create_window(NULL, surface);
-			rail_state = surface->backend_state;
-			if (rail_state && rail_state->window_id) {
-				if (api && api->request_window_icon)
-					api->request_window_icon(surface);
-				wl_list_for_each_reverse(sub, &surface->subsurface_list, parent_link) {
-					struct weston_surface_rail_state *sub_rail_state = sub->surface->backend_state;
-					if (sub->surface == surface)
-						continue;
-					if (!sub_rail_state || sub_rail_state->window_id == 0)
-						rdp_rail_create_window(NULL, sub->surface);
-				}
-			}
+		if (rdp_rail_sync_surface(b, view->surface))
 			anyWindowCreated = true;
-		}
+	}
+
+	/* Minimized views are kept by the shell outside compositor->view_list.
+	 * Their RDP windows were destroyed when the previous client disconnected,
+	 * so recreate them too, or they are left with no window on the client. */
+	if (api && api->for_each_minimized_surface) {
+		struct rdp_rail_sync_minimized_data sync = { .b = b };
+
+		api->for_each_minimized_surface(b->rdprail_shell_context,
+						rdp_rail_sync_minimized_surface, &sync);
+		if (sync.any_window_created)
+			anyWindowCreated = true;
 	}
 
 	if (anyWindowCreated) {
