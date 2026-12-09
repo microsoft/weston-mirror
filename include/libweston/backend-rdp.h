@@ -121,6 +121,13 @@ struct weston_rdprail_shell_api {
 	/** Request to send window minmax info
 	  */
 	void (*request_window_minmax_info)(struct weston_surface *surface);
+
+	/** Call fn for each surface the shell keeps minimized. Minimized views are not in
+	  * compositor->view_list, so the backend cannot find them on its own.
+	  */
+	void (*for_each_minimized_surface)(void *shell_context,
+					   void (*fn)(struct weston_surface *surface, void *data),
+					   void *data);
 };
 
 #define WESTON_RDPRAIL_API_NAME "weston_rdprail_api_v1"
