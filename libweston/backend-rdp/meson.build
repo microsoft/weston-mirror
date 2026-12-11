@@ -81,3 +81,13 @@ plugin_rdp = shared_library(
 )
 env_modmap += 'rdp-backend.so=@0@;'.format(plugin_rdp.full_path())
 install_headers(backend_rdp_h, subdir: dir_include_libweston_install)
+
+test_rdp_zorder = executable(
+	'test-rdp-zorder',
+	'../../tests/rdp-zorder-test.c',
+	objects: plugin_rdp.extract_all_objects(),
+	include_directories: common_inc,
+	dependencies: deps_rdp,
+	install: false,
+)
+test('rdp-zorder', test_rdp_zorder)
