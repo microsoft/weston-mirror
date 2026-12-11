@@ -3608,9 +3608,14 @@ static void
 rdp_rail_notify_window_zorder_change(struct weston_compositor *compositor)
 {
 	struct rdp_backend *b = to_rdp_backend(compositor);
-	RdpPeerContext *peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
+	RdpPeerContext *peer_ctx;
 
 	assert_compositor_thread(b);
+
+	if (!b->rdp_peer)
+		return;
+
+	peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
 
 	/* z order will be sent to client at next repaint */
 	peer_ctx->is_window_zorder_dirty = true;
