@@ -116,6 +116,35 @@ rdp_rail_get_parent_surface(struct weston_surface *surface)
 	return main_surface == surface ? NULL : main_surface;
 }
 
+/* Returns the surface a window command applies to. Windows can send
+   them for a subsurface's window, which maps to its toplevel. */
+static struct weston_surface *
+rdp_rail_get_toplevel_surface(struct rdp_backend *b,
+			      struct weston_surface *surface,
+			      const char *request)
+{
+	struct weston_surface_rail_state *rail_state = surface->backend_state;
+	struct weston_surface_rail_state *toplevel_rail_state;
+	struct weston_surface *toplevel;
+
+	if (!surface->role_name ||
+	    strcmp(surface->role_name, "wl_subsurface") != 0)
+		return surface;
+
+	toplevel = rdp_rail_get_parent_surface(surface);
+	if (!toplevel || !toplevel->backend_state) {
+		rdp_debug_verbose(b, "Client: %s: WindowId:0x%x is a subsurface without toplevel window\n",
+				  request, rail_state->window_id);
+		return NULL;
+	}
+
+	toplevel_rail_state = toplevel->backend_state;
+	rdp_debug_verbose(b, "Client: %s: WindowId:0x%x is a subsurface, redirected to toplevel WindowId:0x%x\n",
+			  request, rail_state->window_id,
+			  toplevel_rail_state->window_id);
+	return toplevel;
+}
+
 static void rdp_rail_dump_window_label(struct weston_surface *surface, char *label, uint32_t label_size);
 
 struct lang_GUID {
@@ -405,6 +434,8 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
 	if (!freeOnly)
 		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
 						snap->windowId);
+	if (surface)
+		surface = rdp_rail_get_toplevel_surface(b, surface, "SnapArrange");
 	if (surface) {
 		rail_state = surface->backend_state;
 		if (api && api->request_window_snap) {
@@ -456,6 +487,7 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 	struct rdp_backend *b = peer_ctx->rdpBackend;
 	struct weston_surface *surface;
 	struct weston_surface_rail_state *rail_state;
+	struct weston_surface_rail_state *moved_rail_state = NULL;
 	pixman_rectangle32_t windowMoveRect;
 	struct weston_geometry geometry;
 	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
@@ -474,12 +506,38 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
 						windowMove->windowId);
 	if (surface) {
+		moved_rail_state = surface->backend_state;
+		surface = rdp_rail_get_toplevel_surface(b, surface, "WindowMove");
+	}
+	if (surface) {
 		rail_state = surface->backend_state;
 		if (api && api->request_window_move) {
 			windowMoveRect.x = windowMove->left;
 			windowMoveRect.y = windowMove->top;
 			windowMoveRect.width = windowMove->right - windowMove->left;
 			windowMoveRect.height = windowMove->bottom - windowMove->top;
+			if (rail_state != moved_rail_state) {
+				/* Move the toplevel by the same offset. */
+				int32_t dx = windowMove->left - moved_rail_state->clientPos.x;
+				int32_t dy = windowMove->top - moved_rail_state->clientPos.y;
+
+				if (!moved_rail_state->isWindowSnapped) {
+					dx += (int32_t)moved_rail_state->window_margin_left;
+					dy += (int32_t)moved_rail_state->window_margin_top;
+				}
+				windowMoveRect.x = rail_state->clientPos.x + dx;
+				windowMoveRect.y = rail_state->clientPos.y + dy;
+				windowMoveRect.width = rail_state->clientPos.width;
+				windowMoveRect.height = rail_state->clientPos.height;
+				if (!rail_state->isWindowSnapped) {
+					windowMoveRect.x -= (int32_t)rail_state->window_margin_left;
+					windowMoveRect.y -= (int32_t)rail_state->window_margin_top;
+					windowMoveRect.width += rail_state->window_margin_left +
+								rail_state->window_margin_right;
+					windowMoveRect.height += rail_state->window_margin_top +
+								 rail_state->window_margin_bottom;
+				}
+			}
 			if (!rail_state->isWindowSnapped) {
 				/* WindowMove PDU include window resize margin */
 				/* [MS-RDPERP] - v20200304 - 3.2.5.1.6 Processing Window Information Orders
@@ -545,6 +603,8 @@ rail_client_Syscommand_callback(bool freeOnly, void *arg)
 	if (!freeOnly)
 		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
 						syscommand->windowId);
+	if (surface)
+		surface = rdp_rail_get_toplevel_surface(b, surface, "ClientSyscommand");
 	if (!surface) {
 		rdp_debug_error(b,
 				"Client: ClientSyscommand: WindowId:0x%x is not found.\n",
