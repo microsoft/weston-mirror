@@ -2065,6 +2065,7 @@ rdp_rail_update_window(struct weston_surface *surface,
 	RECTANGLE_16 window_vis;
 	uint32_t window_margin_top = 0, window_margin_left = 0;
 	uint32_t window_margin_right = 0, window_margin_bottom = 0;
+	uint32_t owner_window_id;
 	int numViews;
 	struct weston_view *view;
 	uint32_t window_id;
@@ -2086,11 +2087,9 @@ rdp_rail_update_window(struct weston_surface *surface,
 		return 0;
 
 	if (surface->role_name != NULL) {
-		if (!rail_state->parent_surface) {
-			if (strcmp(surface->role_name, "wl_subsurface") == 0) {
-				rdp_rail_set_parent_surface(rail_state,
-							    rdp_rail_get_parent_surface(surface));
-			}
+		if (strcmp(surface->role_name, "wl_subsurface") == 0) {
+			rdp_rail_set_parent_surface(rail_state,
+						    rdp_rail_get_parent_surface(surface));
 		}
 		if (!rail_state->isCursor) {
 			if (strcmp(surface->role_name, "wl_pointer-cursor") == 0) {
@@ -2256,6 +2255,17 @@ rdp_rail_update_window(struct weston_surface *surface,
 		rail_state->output_scale = surface->output->current_scale;
 	}
 
+	/* A subsurface can be reparented without any other change. */
+	owner_window_id = rail_state->parent_window_id;
+	if (rail_state->parent_surface &&
+	    rail_state->parent_surface->backend_state) {
+		struct weston_surface_rail_state *parent_rail_state =
+			rail_state->parent_surface->backend_state;
+
+		if (parent_rail_state->window_id)
+			owner_window_id = parent_rail_state->window_id;
+	}
+
 	/* Adjust the Windows size and position on the screen */
 	if (rail_state->clientPos.x != newClientPos.x ||
 	    rail_state->clientPos.y != newClientPos.y ||
@@ -2263,26 +2273,22 @@ rdp_rail_update_window(struct weston_surface *surface,
 	    rail_state->clientPos.height != newClientPos.height ||
 	    rail_state->showState != rail_state->showState_requested ||
 	    rail_state->get_label != surface->get_label ||
+	    rail_state->parent_window_id != owner_window_id ||
 	    rail_state->forceUpdateWindowState) {
   		window_order_info.windowId = window_id;
 		window_order_info.fieldFlags =
 			WINDOW_ORDER_TYPE_WINDOW;
 
-		if (rail_state->parent_surface &&
-		    rail_state->parent_surface->backend_state) {
-			struct weston_surface_rail_state *parent_rail_state =
-				rail_state->parent_surface->backend_state;
-			if (rail_state->parent_window_id != parent_rail_state->window_id) {
-				window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
+		if (rail_state->parent_window_id != owner_window_id) {
+			window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
 
-				window_state_order.ownerWindowId = parent_rail_state->window_id;
+			window_state_order.ownerWindowId = owner_window_id;
 
-				rail_state->parent_window_id = parent_rail_state->window_id;
+			rail_state->parent_window_id = owner_window_id;
 
-				rdp_debug_verbose(b, "WindowUpdate(0x%x - parent window id:%x)\n",
-						  window_id,
-						  rail_state->parent_window_id);
-			}
+			rdp_debug_verbose(b, "WindowUpdate(0x%x - parent window id:%x)\n",
+					  window_id,
+					  rail_state->parent_window_id);
 		}
 
 		if (rail_state->showState != rail_state->showState_requested) {
