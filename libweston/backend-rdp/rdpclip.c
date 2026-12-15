@@ -220,7 +220,8 @@ clipboard_process_text_utf8(struct rdp_clipboard_data_source *source, bool is_se
 							source->data_contents.size,
 							data_contents.data,
 							data_size);
-		assert(data_contents.size == (data_size_in_char * 2));
+		if (data_contents.size != (data_size_in_char * 2))
+			goto error_return;
 	} else {
 		/* Windows to Linux (UNICODE to utf-8) */
 		size_t data_size;
