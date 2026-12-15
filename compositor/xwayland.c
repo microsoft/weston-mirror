@@ -128,6 +128,9 @@ spawn_xserver(void *user_data, const char *display, int abstract_fd, int unix_fd
 		 * it's done with that. */
 		signal(SIGUSR1, SIG_IGN);
 
+		/* SIG_IGN survives exec. */
+		signal(SIGPIPE, SIG_DFL);
+
 		// Build our parameters
 		#define ARGS_COUNT 13
 		const char *argv[ARGS_COUNT] = {

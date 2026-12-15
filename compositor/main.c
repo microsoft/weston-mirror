@@ -390,6 +390,9 @@ child_client_exec(int sockfd, const char *path)
 	sigfillset(&allsigs);
 	sigprocmask(SIG_UNBLOCK, &allsigs, NULL);
 
+	/* SIG_IGN survives exec. */
+	signal(SIGPIPE, SIG_DFL);
+
 	/* Launch clients as the user. Do not launch clients with wrong euid. */
 	if (seteuid(getuid()) == -1) {
 		weston_log("compositor: failed seteuid\n");
@@ -3456,6 +3459,10 @@ wet_main(int argc, char *argv[])
 	sigemptyset(&action.sa_mask);
 	action.sa_flags = 0;
 	sigaction(SIGINT, &action, NULL);
+
+	/* Writes to a closed pipe fail with EPIPE instead of killing weston. */
+	signal(SIGPIPE, SIG_IGN);
+
 	if (!signals[0] || !signals[1] || !signals[2])
 		goto out_signals;
 

@@ -38,6 +38,7 @@
 
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <assert.h>
@@ -856,6 +857,9 @@ translate_to_windows_path(struct desktop_shell *shell, char *image_name, size_t 
 		}
 
 		if (pid == 0) {
+			/* SIG_IGN survives exec. */
+			signal(SIGPIPE, SIG_DFL);
+
 			if (dup2(pipe[1], STDOUT_FILENO) < 0) {
 				shell_rdp_debug(shell, "app_list_monitor_thread: dup2 failed: %s\n", strerror(errno));
 			} else {
