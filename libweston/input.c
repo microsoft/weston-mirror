@@ -1872,7 +1872,9 @@ weston_view_activate(struct weston_view *view,
 			peek_next_activate_serial(compositor);
 	}
 
-	weston_seat_set_keyboard_focus(seat, view->surface);
+	/* A sub-surface never has the keyboard focus of any seat. */
+	weston_seat_set_keyboard_focus(seat,
+				       weston_surface_get_main_surface(view->surface));
 }
 
 WL_EXPORT void
