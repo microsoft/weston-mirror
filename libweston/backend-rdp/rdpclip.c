@@ -1192,7 +1192,7 @@ clipboard_data_source_send(struct weston_data_source *base,
 		source->state = RDP_CLIPBOARD_SOURCE_FAILED;
 		weston_log("RDP %s (%p:%s) specified format \"%s\" index:%d formatId:%d is not supported by client\n",
 			   __func__, source, clipboard_data_source_state_to_string(source),
-			   mime_type, index, source->client_format_id_table[index]);
+			   mime_type, index, index >= 0 ? source->client_format_id_table[index] : 0);
 		goto error_return_close_fd;
 	}
 
