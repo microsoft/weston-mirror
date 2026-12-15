@@ -65,6 +65,13 @@ writable_callback(int fd, uint32_t mask, void *data)
 			   fd, wm->property_start, remainder, strerror(errno));
 		close(fd);
 		wm->data_source_fd = -1;
+		if (wm->incr) {
+			/* The reader is gone. Keep going so the owner can finish. */
+			xcb_delete_property(wm->conn,
+					    wm->selection_window,
+					    wm->atom.wl_selection);
+			xcb_flush(wm->conn);
+		}
 		return 1;
 	}
 
@@ -138,14 +145,23 @@ weston_wm_get_incr_chunk(struct weston_wm *wm)
 		free(logstr);
 	}
 
-	if (xcb_get_property_value_length(reply) > 0) {
+	if (xcb_get_property_value_length(reply) > 0 &&
+	    wm->data_source_fd < 0) {
+		/* The reader is gone, drop the chunk. */
+		free(reply);
+		xcb_delete_property(wm->conn,
+				    wm->selection_window,
+				    wm->atom.wl_selection);
+	} else if (xcb_get_property_value_length(reply) > 0) {
 		/* reply's ownership is transferred to wm, which is responsible
 		 * for freeing it */
 		weston_wm_write_property(wm, reply);
 	} else {
 		weston_log("transfer write complete (zero size reply)\n");
-		close(wm->data_source_fd);
+		if (wm->data_source_fd >= 0)
+			close(wm->data_source_fd);
 		wm->data_source_fd = -1;
+		wm->incr = 0;
 		free(reply);
 	}
 }
