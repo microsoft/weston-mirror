@@ -452,8 +452,12 @@ dump_property(FILE *fp, struct weston_wm *wm,
 			 reply->value_len);
 
 	if (reply->type == wm->atom.incr) {
-		incr_value = xcb_get_property_value(reply);
-		fprintf(fp, "%d\n", *incr_value);
+		if (reply->format == 32 && reply->value_len > 0) {
+			incr_value = xcb_get_property_value(reply);
+			fprintf(fp, "%d\n", *incr_value);
+		} else {
+			fprintf(fp, "(empty)\n");
+		}
 	} else if (reply->type == wm->atom.utf8_string ||
 	           reply->type == wm->atom.string) {
 		text_value = xcb_get_property_value(reply);
