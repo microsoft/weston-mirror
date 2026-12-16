@@ -1088,6 +1088,9 @@ weston_output_share(struct weston_output *output, const char* command)
 		sigfillset(&allsigs);
 		sigprocmask(SIG_UNBLOCK, &allsigs, NULL);
 
+		/* SIG_IGN survives exec. */
+		signal(SIGPIPE, SIG_DFL);
+
 		/* Launch clients as the user. Do not launch clients with
 		 * wrong euid. */
 		if (seteuid(getuid()) == -1) {
