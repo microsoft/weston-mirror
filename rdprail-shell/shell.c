@@ -4007,6 +4007,9 @@ shell_backend_request_window_activate(void *shell_context, struct weston_seat *s
 		   window can correctly show as 'not focused' state (such as title bar) while client
 		   (Windows) application has focus. */
 		surface = shell->focus_proxy_surface;
+	} else {
+		/* Activate the toplevel instead. NULL if the parent is gone. */
+		surface = weston_surface_get_main_surface(surface);
 	}
 	if (!surface) {
 		/* if no proxy window provided, nothing here can do */
