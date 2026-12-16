@@ -415,6 +415,73 @@ send_app_entry(struct desktop_shell *shell, char *key, struct app_entry *entry,
 		pixman_image_unref(app_list_data.appIcon);
 }
 
+
+/*
+ * Prefer the canonical desktop ID. For legacy applications
+ * reporting only its last component, accept a unique match.
+ *
+ * Called from the application-list worker thread.
+ */
+static struct app_entry *
+app_list_resolve_id(struct app_list_context *context,
+                    const char *id, const char **resolved_id)
+{
+	struct app_entry *entry;
+	const char *match = NULL;
+	char **keys = NULL;
+	int count;
+
+	if (resolved_id)
+		*resolved_id = id;
+
+	if (!id || !*id)
+		return NULL;
+
+	entry = HashTable_GetItemValue(context->table, (void *)id);
+	if (entry)
+		return entry;
+
+	/* Do not guess a different namespace for a qualified ID. */
+	if (strchr(id, '.'))
+		return NULL;
+
+	count = HashTable_GetKeys(context->table,
+	                         (ULONG_PTR **)&keys);
+
+	if (count < 0) {
+		free(keys);
+		return NULL;
+	}
+
+	for (int i = 0; i < count; i++) {
+		const char *suffix = strrchr(keys[i], '.');
+
+		if (!suffix || strcmp(suffix + 1, id) != 0)
+			continue;
+
+		if (match) {
+			/* Ambiguous short ID. */
+			match = NULL;
+			break;
+		}
+
+		match = keys[i];
+	}
+
+	entry = NULL;
+
+	if (match) {
+		entry = HashTable_GetItemValue(context->table,
+		                              (void *)match);
+
+		if (entry && resolved_id)
+			*resolved_id = match;
+	}
+
+	free(keys);
+	return entry;
+}
+
 static void
 send_associate_window_app_id(struct desktop_shell *shell, pid_t pid, char *app_id, uint32_t window_id)
 {
@@ -423,11 +490,12 @@ send_associate_window_app_id(struct desktop_shell *shell, pid_t pid, char *app_i
 	struct app_entry *entry;
 	char *app_exec = NULL;
 	char *app_desc = NULL;
+	const char *resolved_id = app_id;
 
 	if (!shell->rdprail_api->notify_app_list)
 		return;
 
-	entry = (struct app_entry *)HashTable_GetItemValue(context->table, app_id);
+	entry = app_list_resolve_id(context, app_id, &resolved_id);
 	if (entry) {
 		app_exec = entry->try_exec ? entry->try_exec : entry->exec;
 		app_desc = entry->name;
@@ -441,7 +509,7 @@ send_associate_window_app_id(struct desktop_shell *shell, pid_t pid, char *app_i
 		app_desc = app_id;
 
 	app_list_data.associateWindowId = true;
-	app_list_data.appId = app_id;
+	app_list_data.appId = (char *)resolved_id;
 	app_list_data.appGroup = NULL;
 	app_list_data.appExecPath = app_exec;
 	app_list_data.appDesc = app_desc;
@@ -653,28 +721,19 @@ static bool
 app_list_key_from_file(char *key, size_t key_length, char *file)
 {
 	char *ext = is_desktop_file(file);
-	if (ext) {
-		copy_string(key, key_length, file);
-		key[ext-file] = '\0'; // drop ".desktop" extention for key.
-		/* Despite wayland protocol specification notes below,
-		   many applications specify only last component of
-		   reserse DNS as app ID, so "FooViewer" only in below example,
-		   thus here make only that part as key.
-		   [from xdg-shell.xml]
-		   <request name="set_app_id">
-			The compositor shell will try to group application surfaces together
-			by their app ID. As a best practice, it is suggested to select app
-			ID's that match the basename of the application's .desktop file.
-			For example, "org.freedesktop.FooViewer" where the .desktop file is
-			"org.freedesktop.FooViewer.desktop".
-		*/
-		char *s = strrchr(key, '.');
-		if (s &&
-			s != key &&
-			*(++s) != '\0')
-			copy_string(key, key_length, s);
-	}
-	return ext != NULL;
+	size_t len;
+
+	if (!ext)
+		return false;
+
+	len = ext - file;
+	if (len == 0 || len >= key_length)
+		return false;
+
+	memcpy(key, file, len);
+	key[len] = '\0';
+
+	return true;
 }
 
 static void
@@ -1126,7 +1185,7 @@ app_list_monitor_thread(LPVOID arg)
 		if (status == WAIT_OBJECT_0 + 3) {
 			shell_rdp_debug(shell, "app_list_monitor_thread: loadIconEvent is signalled. %s\n", context->load_icon.key);
 			if (context->load_icon.key) {
-				entry = (struct app_entry *)HashTable_GetItemValue(context->table, (void*)context->load_icon.key);
+				entry = app_list_resolve_id(context, context->load_icon.key, NULL);
 				if (entry && entry->icon_image) {
 					context->load_icon.image = entry->icon_image;
 					pixman_image_ref(context->load_icon.image);
