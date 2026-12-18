@@ -3300,6 +3300,11 @@ sigint_helper(int sig)
 	raise(SIGUSR2);
 }
 
+static void
+sigpipe_handler(int sig)
+{
+}
+
 WL_EXPORT int
 wet_main(int argc, char *argv[])
 {
@@ -3458,6 +3463,14 @@ wet_main(int argc, char *argv[])
 	sigaction(SIGINT, &action, NULL);
 	if (!signals[0] || !signals[1] || !signals[2])
 		goto out_signals;
+
+	/* Writes to a closed pipe fail with EPIPE instead of killing weston.
+	 * A handler rather than SIG_IGN, because exec resets a handler to
+	 * the default but keeps SIG_IGN, and children must not inherit it. */
+	action.sa_handler = sigpipe_handler;
+	sigemptyset(&action.sa_mask);
+	action.sa_flags = 0;
+	sigaction(SIGPIPE, &action, NULL);
 
 	/* Xwayland uses SIGUSR1 for communicating with weston. Since some
 	   weston plugins may create additional threads, set up any necessary
