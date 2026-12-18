@@ -1476,6 +1476,16 @@ clipboard_data_source_response(bool freeOnly, void *arg)
 		goto free_response;
 	}
 
+	if (source->is_canceled) {
+		/* Nobody is waiting for the data any more. */
+		source->state = RDP_CLIPBOARD_SOURCE_CANCELED;
+		rdp_debug_clipboard(b, "RDP %s (%p:%s) canceled, response dropped\n",
+				    __func__, source,
+				    clipboard_data_source_state_to_string(source));
+		clipboard_data_source_end_request(ctx, source);
+		goto free_response;
+	}
+
 	/* Recieved data from client, cache to data source */
 	wl_array_release(&source->data_contents);
 	source->data_contents = response->data;
