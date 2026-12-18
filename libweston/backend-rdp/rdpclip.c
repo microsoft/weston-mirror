@@ -137,6 +137,16 @@ struct rdp_clipboard_data_request {
 	uint32_t requested_format_index;
 };
 
+/* Client's data response, allocated with the request and passed to the
+ * display loop. */
+struct rdp_clipboard_data_response {
+	struct rdp_loop_task task_base;
+	RdpPeerContext *ctx;
+	uint16_t msg_flags;
+	bool success; /* msg_flags is CB_RESPONSE_OK and data is copied */
+	struct wl_array data;
+};
+
 static char *
 clipboard_data_source_state_to_string(struct rdp_clipboard_data_source *source)
 {
@@ -898,11 +908,29 @@ error_exit:
 	return 0;
 }
 
+static void
+clipboard_data_response_free(struct rdp_clipboard_data_response *response)
+{
+	if (!response)
+		return;
+	wl_array_release(&response->data);
+	free(response);
+}
+
+/* Take back a response the FreeRDP thread has not claimed. */
+static void
+clipboard_data_response_reclaim(RdpPeerContext *ctx)
+{
+	clipboard_data_response_free(__atomic_exchange_n(&ctx->clipboard_inflight_data_response,
+							 NULL, __ATOMIC_ACQ_REL));
+}
+
 /* End the request in flight: close its fd and drop the inflight reference. */
 static void
 clipboard_data_source_end_request(RdpPeerContext *ctx,
 				  struct rdp_clipboard_data_source *source)
 {
+	clipboard_data_response_reclaim(ctx);
 	close(source->data_source_fd);
 	source->data_source_fd = -1;
 	ctx->clipboard_inflight_client_data_source = NULL;
@@ -911,11 +939,9 @@ clipboard_data_source_end_request(RdpPeerContext *ctx,
 
 /* client's reply with error for data request, clean up */
 static void
-clipboard_data_source_fail(bool freeOnly, void *arg)
+clipboard_data_source_fail(RdpPeerContext *ctx,
+			   struct rdp_clipboard_data_source *source)
 {
-	struct rdp_clipboard_data_source *source = wl_container_of(arg, source, task_base);
-	freerdp_peer *client = (freerdp_peer *)source->context;
-	RdpPeerContext *ctx = (RdpPeerContext *)client->context;
 	struct rdp_backend *b = ctx->rdpBackend;
 
 	rdp_debug_clipboard(b, "RDP %s (%p:%s) fd:%d\n", __func__,
@@ -1093,6 +1119,7 @@ clipboard_data_source_send(struct weston_data_source *base,
 	struct weston_seat *seat = ctx->item.seat;
 	struct wl_event_loop *loop = wl_display_get_event_loop(seat->compositor->wl_display);
 	CLIPRDR_FORMAT_DATA_REQUEST formatDataRequest = {};
+	struct rdp_clipboard_data_response *response;
 	int index;
 
 	rdp_debug_clipboard(b, "RDP %s (%p:%s) fd:%d, mime-type:\"%s\"\n",
@@ -1163,6 +1190,19 @@ clipboard_data_source_send(struct weston_data_source *base,
 				goto error_return_unref_source;
 			}
 		} else {
+			/* The FreeRDP thread fills this in when the client responds. */
+			response = zalloc(sizeof(*response));
+			if (!response) {
+				source->state = RDP_CLIPBOARD_SOURCE_FAILED;
+				weston_log("RDP %s (%p:%s) zalloc failed\n",
+					   __func__, source,
+					   clipboard_data_source_state_to_string(source));
+				goto error_return_unref_source;
+			}
+			response->ctx = ctx;
+			wl_array_init(&response->data);
+			__atomic_store_n(&ctx->clipboard_inflight_data_response, response,
+					 __ATOMIC_RELEASE);
 			/* purge cached data */
 			wl_array_release(&source->data_contents);
 			wl_array_init(&source->data_contents);
@@ -1392,6 +1432,72 @@ error_exit_free_request:
 	free(request);
 }
 
+/* Display loop side of clipboard_client_format_data_response(). */
+static void
+clipboard_data_source_response(bool freeOnly, void *arg)
+{
+	struct rdp_clipboard_data_response *response = wl_container_of(arg, response, task_base);
+	RdpPeerContext *ctx = response->ctx;
+	struct rdp_backend *b;
+	struct wl_event_loop *loop;
+	struct rdp_clipboard_data_source *source;
+	bool ret;
+
+	if (freeOnly)
+		goto free_response;
+
+	b = ctx->rdpBackend;
+	assert_compositor_thread(b);
+
+	source = ctx->clipboard_inflight_client_data_source;
+	rdp_debug_clipboard(b, "RDP %s (%p:%s) flags:%d dataLen:%zu\n",
+			    __func__, source,
+			    clipboard_data_source_state_to_string(source),
+			    response->msg_flags, response->data.size);
+
+	if (!source) {
+		rdp_debug_clipboard(b, "RDP %s request ended before its response was handled\n", __func__);
+		goto free_response;
+	}
+
+	/* A request has one response task, so its write cannot have started. */
+	assert(source->transfer_event_source == NULL);
+	assert(source->inflight_write_count == 0);
+
+	if (!response->success) {
+		source->state = RDP_CLIPBOARD_SOURCE_FAILED;
+		if (response->msg_flags != CB_RESPONSE_OK)
+			source->data_response_fail_count++;
+		rdp_debug_clipboard_verbose(b, "Client: %s (%p:%s) fail count:%d\n",
+					    __func__, source,
+					    clipboard_data_source_state_to_string(source),
+					    source->data_response_fail_count);
+		clipboard_data_source_fail(ctx, source);
+		goto free_response;
+	}
+
+	/* Recieved data from client, cache to data source */
+	wl_array_release(&source->data_contents);
+	source->data_contents = response->data;
+	wl_array_init(&response->data);
+	/* data is ready, waiting to be written to destination */
+	source->state = RDP_CLIPBOARD_SOURCE_RECEIVED_DATA;
+
+	loop = wl_display_get_event_loop(b->compositor->wl_display);
+	ret = rdp_event_loop_add_fd(loop, source->data_source_fd, WL_EVENT_WRITABLE,
+				    clipboard_data_source_write,
+				    source, &source->transfer_event_source);
+	if (!ret) {
+		source->state = RDP_CLIPBOARD_SOURCE_FAILED;
+		weston_log("Client: %s (%p:%s) rdp_event_loop_add_fd failed\n",
+			   __func__, source, clipboard_data_source_state_to_string(source));
+		clipboard_data_source_end_request(ctx, source);
+	}
+
+free_response:
+	clipboard_data_response_free(response);
+}
+
 /*************************************\
  * Compositor notification callbacks *
 \*************************************/
@@ -1618,71 +1724,38 @@ clipboard_client_format_data_response(CliprdrServerContext *context, const CLIPR
 	freerdp_peer *client = (freerdp_peer *)context->custom;
 	RdpPeerContext *ctx = (RdpPeerContext *)client->context;
 	struct rdp_backend *b = ctx->rdpBackend;
-	struct wl_event_loop *loop = wl_display_get_event_loop(b->compositor->wl_display);
-	struct rdp_clipboard_data_source *source = ctx->clipboard_inflight_client_data_source;
-	bool success = false;
-	bool ret;
+	struct rdp_clipboard_data_response *response;
 
-	rdp_debug_clipboard(b, "Client: %s (%p:%s) flags:%d dataLen:%d\n",
-			    __func__, source,
-			    clipboard_data_source_state_to_string(source),
+	rdp_debug_clipboard(b, "Client: %s flags:%d dataLen:%d\n",
+			    __func__,
 			    formatDataResponse->msgFlags,
 			    formatDataResponse->dataLen);
 
 	assert_not_compositor_thread(b);
 
-	if (!source) {
-		rdp_debug_clipboard(b, "Client: %s client send data without server asking. protocol error", __func__);
+	/* Claim the request's response and handle it on the display loop. */
+	response = __atomic_exchange_n(&ctx->clipboard_inflight_data_response,
+				       NULL, __ATOMIC_ACQ_REL);
+	if (!response) {
+		rdp_debug_clipboard(b, "Client: %s client send data without server asking. protocol error\n", __func__);
 		return -1;
 	}
-
-	if (source->transfer_event_source || (source->inflight_write_count != 0)) {
-		/* here means client responded more than once for single data request */
-		source->state = RDP_CLIPBOARD_SOURCE_FAILED;
-		weston_log("Client: %s (%p:%s) middle of write loop:%p, %d\n",
-			   __func__, source, clipboard_data_source_state_to_string(source),
-			   source->transfer_event_source, source->inflight_write_count);
-		return -1;
-	}
+	response->msg_flags = formatDataResponse->msgFlags;
 
 	if (formatDataResponse->msgFlags == CB_RESPONSE_OK) {
-		/* Recieved data from client, cache to data source */
-		if (wl_array_add(&source->data_contents, formatDataResponse->dataLen+1)) {
-			memcpy(source->data_contents.data,
+		/* Recieved data from client, copy to be cached to data source */
+		if (wl_array_add(&response->data, formatDataResponse->dataLen+1)) {
+			memcpy(response->data.data,
 			       formatDataResponse->requestedFormatData,
 			       formatDataResponse->dataLen);
-			source->data_contents.size = formatDataResponse->dataLen;
+			response->data.size = formatDataResponse->dataLen;
 			/* regardless data type, make sure it ends with NULL */
-			((char *)source->data_contents.data)[source->data_contents.size] = '\0';
-			/* data is ready, waiting to be written to destination */
-			source->state = RDP_CLIPBOARD_SOURCE_RECEIVED_DATA;
-			success = true;
-		} else {
-			source->state = RDP_CLIPBOARD_SOURCE_FAILED;
+			((char *)response->data.data)[response->data.size] = '\0';
+			response->success = true;
 		}
-	} else {
-		source->state = RDP_CLIPBOARD_SOURCE_FAILED;
-		source->data_response_fail_count++;
 	}
-	rdp_debug_clipboard_verbose(b, "Client: %s (%p:%s) fail count:%d\n",
-				    __func__, source,
-				    clipboard_data_source_state_to_string(source),
-				    source->data_response_fail_count);
 
-	assert(source->transfer_event_source == NULL);
-	if (success) {
-		ret = rdp_event_loop_add_fd(loop, source->data_source_fd, WL_EVENT_WRITABLE,
-					    clipboard_data_source_write,
-					    source, &source->transfer_event_source);
-		if (!ret) {
-			source->state = RDP_CLIPBOARD_SOURCE_FAILED;
-			weston_log("Client: %s (%p:%s) rdp_event_loop_add_fd failed\n",
-				   __func__, source, clipboard_data_source_state_to_string(source));
-			return -1;
-		}
-	} else {
-		rdp_dispatch_task_to_display_loop(ctx, clipboard_data_source_fail, &source->task_base);
-	}
+	rdp_dispatch_task_to_display_loop(ctx, clipboard_data_source_response, &response->task_base);
 
 	return 0;
 }

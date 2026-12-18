@@ -70,6 +70,7 @@
 
 struct rdp_output;
 struct rdp_clipboard_data_source;
+struct rdp_clipboard_data_response;
 struct rdp_backend;
 
 struct rdp_id_manager {
@@ -274,6 +275,8 @@ struct rdp_peer_context {
 
 	struct rdp_clipboard_data_source* clipboard_client_data_source;
 	struct rdp_clipboard_data_source* clipboard_inflight_client_data_source;
+	/* claimed by the FreeRDP thread when the client responds */
+	struct rdp_clipboard_data_response* clipboard_inflight_data_response;
 
 	struct wl_listener clipboard_selection_listener;
 
