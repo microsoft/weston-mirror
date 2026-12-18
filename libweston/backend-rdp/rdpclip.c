@@ -43,6 +43,7 @@
    Registered clipboard formats are identified by values in the range 0xC000 through 0xFFFF. */
 #define CF_PRIVATE_RTF  49309 /* fake format ID for "Rich Text Format". */
 #define CF_PRIVATE_HTML 49405 /* fake format ID for "HTML Format".*/
+#define CF_PRIVATE_PNG  49410 /* fake format ID for "PNG". */
 
 					       /*          1           2           3           4         5         6           7         8      */
 					       /*01234567890 1 2345678901234 5 67890123456 7 89012345678901234567890 1 234567890123456789012 3 4*/
@@ -92,6 +93,7 @@ struct rdp_clipboard_supported_format clipboard_supported_formats[] = {
 	{ CF_DIB,          NULL,               "image/bmp",                clipboard_process_bmp       },
 	{ CF_PRIVATE_RTF,  "Rich Text Format", "text/rtf",                 clipboard_process_text_raw  },
 	{ CF_PRIVATE_HTML, "HTML Format",      "text/html",                clipboard_process_html      },
+	{ CF_PRIVATE_PNG,  "PNG",              "image/png",                NULL                        },
 };
 #define RDP_NUM_CLIPBOARD_FORMATS ARRAY_LENGTH(clipboard_supported_formats)
 
@@ -649,6 +651,9 @@ clipboard_format_id_to_string(UINT32 formatId, bool is_server_format_id)
 
 		if (formatId == CF_PRIVATE_RTF)
 			return "CF_PRIVATE_RTF";
+
+		if (formatId == CF_PRIVATE_PNG)
+			return "CF_PRIVATE_PNG";
 	} else {
 		/* From MSDN, RegisterClipboardFormat API.
 		   Registered clipboard formats are identified by values in the range 0xC000 through 0xFFFF. */
