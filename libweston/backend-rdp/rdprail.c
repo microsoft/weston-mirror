@@ -411,6 +411,14 @@ rail_client_Activate_callback(bool freeOnly, void *arg)
 
 	assert_compositor_thread(b);
 
+	/* Before request_window_activate(), which can sync the Z order. */
+	if (!freeOnly) {
+		if (activate->enabled)
+			peer_ctx->active_window_id = activate->windowId;
+		else if (activate->windowId == peer_ctx->active_window_id)
+			peer_ctx->active_window_id = 0;
+	}
+
 	if (!freeOnly &&
 	    api && api->request_window_activate &&
 	    b->rdprail_shell_context) {
@@ -2050,6 +2058,8 @@ rdp_rail_destroy_window(struct wl_listener *listener, void *data)
 
 	rdp_id_manager_free_id(&peer_ctx->windowId, window_id);
 	rail_state->window_id = 0;
+	if (peer_ctx->active_window_id == window_id)
+		peer_ctx->active_window_id = 0;
 
 	/* as window destroyed, mark z order dirty and if this is active window, clear it */
 	/* TODO: ideally this better be triggered from shell, but shell isn't notified
@@ -3224,6 +3234,53 @@ rdp_insert_window_zorder_array(struct weston_view *view,
 	return iCurrent;
 }
 
+/* Window to report as active. msrdc activates the reported window. If
+   that is not the one Windows has active, the next click makes Windows
+   activate its window again, msrdc swallows the press and the click is
+   lost. So keep reporting the window Windows has active while it is in
+   the keyboard focus's tree. */
+static uint32_t
+rdp_rail_get_active_window_id(RdpPeerContext *peer_ctx,
+			      const uint32_t *windowIdArray,
+			      uint32_t numWindowIds)
+{
+	struct weston_surface *focus;
+	struct weston_surface *root;
+	struct weston_surface *surface;
+	struct weston_surface_rail_state *rail_state = NULL;
+	bool focus_found = false;
+	bool active_found = false;
+	uint32_t first = 0;
+	uint32_t i;
+
+	focus = rdp_rail_get_keyboard_focus(peer_ctx);
+	if (focus)
+		rail_state = focus->backend_state;
+	if (!rail_state)
+		return windowIdArray[0];
+
+	root = rdp_rail_get_root_surface(focus);
+
+	/* windows of the focus's tree, topmost first */
+	for (i = 0; i < numWindowIds; i++) {
+		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
+						windowIdArray[i]);
+		if (!surface || rdp_rail_get_root_surface(surface) != root)
+			continue;
+		if (!first)
+			first = windowIdArray[i];
+		if (windowIdArray[i] == rail_state->window_id)
+			focus_found = true;
+		if (windowIdArray[i] == peer_ctx->active_window_id)
+			active_found = true;
+	}
+
+	if (!focus_found)
+		return windowIdArray[0];
+
+	return active_found ? peer_ctx->active_window_id : first;
+}
+
 static void
 rdp_rail_sync_window_zorder(struct weston_compositor *compositor)
 {
@@ -3274,13 +3331,18 @@ rdp_rail_sync_window_zorder(struct weston_compositor *compositor)
 	}
 	assert(iCurrent <= numWindowId);
 	if (iCurrent > 0) {
-		rdp_debug_verbose(b, "    send Window Z order: numWindowIds:%d\n",
-				  iCurrent);
+		monitored_desktop_order.activeWindowId =
+			rdp_rail_get_active_window_id(peer_ctx, windowIdArray,
+						      iCurrent);
+		peer_ctx->active_window_id =
+			monitored_desktop_order.activeWindowId;
+		rdp_debug_verbose(b, "    send Window Z order: numWindowIds:%d active:%x\n",
+				  iCurrent,
+				  monitored_desktop_order.activeWindowId);
 
 		window_order_info.fieldFlags = WINDOW_ORDER_TYPE_DESKTOP |
 					       WINDOW_ORDER_FIELD_DESKTOP_ZORDER |
 					       WINDOW_ORDER_FIELD_DESKTOP_ACTIVE_WND;
-		monitored_desktop_order.activeWindowId = windowIdArray[0];
 		monitored_desktop_order.numWindowIds = iCurrent;
 		monitored_desktop_order.windowIds = windowIdArray;
 
