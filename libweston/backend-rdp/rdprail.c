@@ -154,6 +154,49 @@ rdp_rail_get_owner_window_id(struct weston_surface *surface)
 	return rail_state->window_id;
 }
 
+/* Surface a client window order acts on. A sub-surface's window is part
+   of its main surface, so orders on it act on the main surface. */
+static struct weston_surface *
+rdp_rail_lookup_order_surface(RdpPeerContext *peer_ctx, uint32_t window_id,
+			      struct weston_surface **window_surface)
+{
+	struct weston_surface *surface;
+	struct weston_surface *main_surface;
+	struct weston_surface_rail_state *rail_state;
+
+	surface = rdp_id_manager_lookup(&peer_ctx->windowId, window_id);
+	if (window_surface)
+		*window_surface = surface;
+	if (!surface)
+		return NULL;
+
+	/* NULL if the sub-surface lost its parent */
+	main_surface = weston_surface_get_main_surface(surface);
+	if (!main_surface)
+		return surface;
+	rail_state = main_surface->backend_state;
+	if (!rail_state || !rail_state->isWindowCreated)
+		return surface;
+
+	return main_surface;
+}
+
+/* Force an update of window_surface, the sub-surface whose window a
+   move or snap was for, in case its main surface did not move. */
+static void
+rdp_rail_force_update_order_window(struct weston_surface *surface,
+				   struct weston_surface *window_surface)
+{
+	struct weston_surface_rail_state *rail_state;
+
+	if (window_surface == surface)
+		return;
+
+	rail_state = window_surface->backend_state;
+	rail_state->forceUpdateWindowState = true;
+	rdp_rail_schedule_update_window(NULL, window_surface);
+}
+
 #ifdef HAVE_FREERDP_RDPAPPLIST_H
 static void
 applist_client_Caps_callback(bool freeOnly, void *arg)
@@ -346,8 +389,9 @@ rail_client_Activate_callback(bool freeOnly, void *arg)
 	    api && api->request_window_activate &&
 	    b->rdprail_shell_context) {
 		if (activate->windowId && activate->enabled) {
-			surface = rdp_id_manager_lookup(&peer_ctx->windowId,
-							activate->windowId);
+			surface = rdp_rail_lookup_order_surface(peer_ctx,
+								activate->windowId,
+								NULL);
 			if (!surface)
 				rdp_debug_error(b, "Client: ClientActivate: WindowId:0x%x is not found.\n",
 						activate->windowId);
@@ -378,6 +422,7 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
 	struct rdp_backend *b = peer_ctx->rdpBackend;
 	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
 	struct weston_surface *surface;
+	struct weston_surface *snapped_surface;
 	struct weston_surface_rail_state *rail_state;
 	pixman_rectangle32_t snap_rect;
 	struct weston_geometry geometry;
@@ -393,8 +438,9 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
 
 	surface = NULL;
 	if (!freeOnly)
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
-						snap->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx,
+							snap->windowId,
+							&snapped_surface);
 	if (surface) {
 		rail_state = surface->backend_state;
 		if (api && api->request_window_snap) {
@@ -422,6 +468,7 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
 						 snap_rect.height);
 			rail_state->forceUpdateWindowState = true;
 			rdp_rail_schedule_update_window(NULL, surface);
+			rdp_rail_force_update_order_window(surface, snapped_surface);
 		}
 	}
 
@@ -436,6 +483,39 @@ rail_client_SnapArrange(RailServerContext *context, const RAIL_SNAP_ARRANGE *arg
 	return CHANNEL_RC_OK;
 }
 
+/* Client area for rail_state's window from a WindowMove of
+   moved_rail_state's window. When that is a sub-surface's window,
+   its main surface moves by as much. */
+static void
+rdp_rail_get_window_move_rect(const RAIL_WINDOW_MOVE_ORDER *windowMove,
+			      struct weston_surface_rail_state *moved_rail_state,
+			      struct weston_surface_rail_state *rail_state,
+			      pixman_rectangle32_t *rect)
+{
+	rect->x = windowMove->left;
+	rect->y = windowMove->top;
+	rect->width = windowMove->right - windowMove->left;
+	rect->height = windowMove->bottom - windowMove->top;
+	if (!moved_rail_state->isWindowSnapped) {
+		/* WindowMove PDU include window resize margin */
+		/* [MS-RDPERP] - v20200304 - 3.2.5.1.6 Processing Window Information Orders
+		    However, the Client Window Move PDU (section 2.2.2.7.4) and Client Window Snap PDU
+		    (section 2.2.2.7.5) do include resize margins in the window boundaries. */
+		rect->x += moved_rail_state->window_margin_left;
+		rect->y += moved_rail_state->window_margin_top;
+		rect->width -= moved_rail_state->window_margin_left +
+			       moved_rail_state->window_margin_right;
+		rect->height -= moved_rail_state->window_margin_top +
+				moved_rail_state->window_margin_bottom;
+	}
+	if (rail_state != moved_rail_state) {
+		rect->x += rail_state->clientPos.x - moved_rail_state->clientPos.x;
+		rect->y += rail_state->clientPos.y - moved_rail_state->clientPos.y;
+		rect->width = rail_state->clientPos.width;
+		rect->height = rail_state->clientPos.height;
+	}
+}
+
 static void
 rail_client_WindowMove_callback(bool freeOnly, void *arg)
 {
@@ -445,7 +525,9 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 	RdpPeerContext *peer_ctx = (RdpPeerContext *)client->context;
 	struct rdp_backend *b = peer_ctx->rdpBackend;
 	struct weston_surface *surface;
+	struct weston_surface *moved_surface;
 	struct weston_surface_rail_state *rail_state;
+	struct weston_surface_rail_state *moved_rail_state;
 	pixman_rectangle32_t windowMoveRect;
 	struct weston_geometry geometry;
 	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
@@ -461,27 +543,17 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 
 	surface = NULL;
 	if (!freeOnly)
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
-						windowMove->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx,
+							windowMove->windowId,
+							&moved_surface);
 	if (surface) {
 		rail_state = surface->backend_state;
+		moved_rail_state = moved_surface->backend_state;
 		if (api && api->request_window_move) {
-			windowMoveRect.x = windowMove->left;
-			windowMoveRect.y = windowMove->top;
-			windowMoveRect.width = windowMove->right - windowMove->left;
-			windowMoveRect.height = windowMove->bottom - windowMove->top;
-			if (!rail_state->isWindowSnapped) {
-				/* WindowMove PDU include window resize margin */
-				/* [MS-RDPERP] - v20200304 - 3.2.5.1.6 Processing Window Information Orders
-				    However, the Client Window Move PDU (section 2.2.2.7.4) and Client Window Snap PDU
-				    (section 2.2.2.7.5) do include resize margins in the window boundaries. */
-				windowMoveRect.x += rail_state->window_margin_left;
-				windowMoveRect.y += rail_state->window_margin_top;
-				windowMoveRect.width -= rail_state->window_margin_left +
-							rail_state->window_margin_right;
-				windowMoveRect.height -= rail_state->window_margin_top +
-							 rail_state->window_margin_bottom;
-			}
+			rdp_rail_get_window_move_rect(windowMove,
+						      moved_rail_state,
+						      rail_state,
+						      &windowMoveRect);
 			to_weston_coordinate(peer_ctx,
 					     &windowMoveRect.x,
 					     &windowMoveRect.y,
@@ -504,6 +576,7 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 						 windowMoveRect.height);
 			rail_state->forceUpdateWindowState = true;
 			rdp_rail_schedule_update_window(NULL, surface);
+			rdp_rail_force_update_order_window(surface, moved_surface);
 		}
 	}
 
@@ -533,8 +606,9 @@ rail_client_Syscommand_callback(bool freeOnly, void *arg)
 
 	surface = NULL;
 	if (!freeOnly)
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
-						syscommand->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx,
+							syscommand->windowId,
+							NULL);
 	if (!surface) {
 		rdp_debug_error(b,
 				"Client: ClientSyscommand: WindowId:0x%x is not found.\n",
@@ -792,7 +866,7 @@ rail_client_ClientGetAppidReq_callback(bool freeOnly, void *arg)
 	if (!freeOnly &&
 	    api && api->get_window_app_id) {
 
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId, getAppidReq->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx, getAppidReq->windowId, NULL);
 		if (!surface) {
 			rdp_debug_error(b, "Client: ClientGetAppidReq: WindowId:0x%x is not found.\n",
 					getAppidReq->windowId);
