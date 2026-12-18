@@ -898,6 +898,17 @@ error_exit:
 	return 0;
 }
 
+/* End the request in flight: close its fd and drop the inflight reference. */
+static void
+clipboard_data_source_end_request(RdpPeerContext *ctx,
+				  struct rdp_clipboard_data_source *source)
+{
+	close(source->data_source_fd);
+	source->data_source_fd = -1;
+	ctx->clipboard_inflight_client_data_source = NULL;
+	clipboard_data_source_unref(source);
+}
+
 /* client's reply with error for data request, clean up */
 static void
 clipboard_data_source_fail(bool freeOnly, void *arg)
@@ -938,11 +949,7 @@ clipboard_data_source_fail(bool freeOnly, void *arg)
 	/* data never has been sent to write(), so must not be processed. */
 	assert(source->is_data_processed == FALSE);
 	/* close fd to server clipboard stop pulling data. */
-	close(source->data_source_fd);
-	source->data_source_fd = -1;
-	/* clear inflight data source from client to server. */
-	ctx->clipboard_inflight_client_data_source = NULL;
-	clipboard_data_source_unref(source);
+	clipboard_data_source_end_request(ctx, source);
 }
 
 /* Send client's clipboard data to the requesting application at server side */
@@ -1040,18 +1047,15 @@ clipboard_data_source_write(int fd, uint32_t mask, void *arg)
 	}
 
 fail:
-	/* Here write is either completed, canceled or failed, so close the pipe. */
-	close(source->data_source_fd);
-	source->data_source_fd = -1;
-	/* and remove the event source */
+	/* Here write is either completed, canceled or failed, so remove the event source */
 	wl_event_source_remove(source->transfer_event_source);
 	source->transfer_event_source = NULL;
 	/* and reset the inflight transfer state. */
 	source->inflight_write_count = 0;
 	source->inflight_data_to_write = NULL;
 	source->inflight_data_size = 0;
-	ctx->clipboard_inflight_client_data_source = NULL;
-	clipboard_data_source_unref(source);
+	/* and end the request, closing the pipe. */
+	clipboard_data_source_end_request(ctx, source);
 
 	return 0;
 }
@@ -1188,13 +1192,12 @@ clipboard_data_source_send(struct weston_data_source *base,
 	return;
 
 error_return_unref_source:
-	source->data_source_fd = -1;
 	assert(source->inflight_write_count == 0);
 	assert(source->inflight_data_to_write == NULL);
 	assert(source->inflight_data_size == 0);
 	assert(ctx->clipboard_inflight_client_data_source == source);
-	ctx->clipboard_inflight_client_data_source = NULL;
-	clipboard_data_source_unref(source);
+	clipboard_data_source_end_request(ctx, source);
+	return;
 
 error_return_close_fd:
 	close(fd);
@@ -1806,11 +1809,9 @@ rdp_clipboard_destroy(RdpPeerContext *ctx)
 		ctx->clipboard_selection_listener.notify = NULL;
 	}
 
-	if (ctx->clipboard_inflight_client_data_source) {
-		data_source = ctx->clipboard_inflight_client_data_source;
-		ctx->clipboard_inflight_client_data_source = NULL;
-		clipboard_data_source_unref(data_source);
-	}
+	if (ctx->clipboard_inflight_client_data_source)
+		clipboard_data_source_end_request(ctx,
+						  ctx->clipboard_inflight_client_data_source);
 
 	if (ctx->clipboard_client_data_source) {
 		data_source = ctx->clipboard_client_data_source;
