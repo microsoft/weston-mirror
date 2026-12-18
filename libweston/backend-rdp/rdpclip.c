@@ -195,7 +195,7 @@ clipboard_process_text_utf8(struct rdp_clipboard_data_source *source, bool is_se
 
 	if (is_send) {
 		char *data = source->data_contents.data;
-		size_t data_size, data_size_in_char;
+		size_t data_size, data_size_in_char, converted_in_char;
 
 		/* Linux to Windows (convert utf-8 to UNICODE) */
 		/* Include terminating NULL in size */
@@ -204,24 +204,25 @@ clipboard_process_text_utf8(struct rdp_clipboard_data_source *source, bool is_se
 		source->data_contents.size++;
 
 		/* obtain size in UNICODE */
-		data_size = MultiByteToWideChar(CP_UTF8, 0,
-						data,
-						source->data_contents.size,
-						NULL, 0);
-		if (data_size < 1)
+		data_size_in_char = MultiByteToWideChar(CP_UTF8, 0,
+							data,
+							source->data_contents.size,
+							NULL, 0);
+		if (data_size_in_char < 1)
 			goto error_return;
 
-		data_size *= 2; /* convert to size in bytes. */
+		data_size = data_size_in_char * 2; /* convert to size in bytes. */
 		if (!wl_array_add(&data_contents, data_size))
 			goto error_return;
 
 		/* convert to UNICODE */
-		data_size_in_char = MultiByteToWideChar(CP_UTF8, 0,
+		converted_in_char = MultiByteToWideChar(CP_UTF8, 0,
 							data,
 							source->data_contents.size,
 							data_contents.data,
-							data_size);
-		assert(data_contents.size == (data_size_in_char * 2));
+							data_size_in_char);
+		if (converted_in_char != data_size_in_char)
+			goto error_return;
 	} else {
 		/* Windows to Linux (UNICODE to utf-8) */
 		size_t data_size;
