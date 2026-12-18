@@ -154,6 +154,31 @@ rdp_rail_get_owner_window_id(struct weston_surface *surface)
 	return rail_state->window_id;
 }
 
+/* Top of the owner chain: the toplevel of a popup or sub-surface. */
+static struct weston_surface *
+rdp_rail_get_root_surface(struct weston_surface *surface)
+{
+	struct weston_surface *owner;
+
+	while ((owner = rdp_rail_get_owner_window_surface(surface)))
+		surface = owner;
+
+	return surface;
+}
+
+static struct weston_surface *
+rdp_rail_get_keyboard_focus(RdpPeerContext *peer_ctx)
+{
+	struct weston_keyboard *keyboard = NULL;
+
+	if (peer_ctx->item.seat)
+		keyboard = weston_seat_get_keyboard(peer_ctx->item.seat);
+	if (!keyboard)
+		return NULL;
+
+	return keyboard->focus;
+}
+
 /* Surface a client window order acts on. A sub-surface's window is part
    of its main surface, so orders on it act on the main surface. */
 static struct weston_surface *
@@ -379,6 +404,7 @@ rail_client_Activate_callback(bool freeOnly, void *arg)
 	struct rdp_backend *b = peer_ctx->rdpBackend;
 	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
 	struct weston_surface *surface = NULL;
+	struct weston_surface *focus;
 
 	rdp_debug_verbose(b, "Client: ClientActivate: WindowId:0x%x, enabled:%d\n",
 			  activate->windowId, activate->enabled);
@@ -389,16 +415,26 @@ rail_client_Activate_callback(bool freeOnly, void *arg)
 	    api && api->request_window_activate &&
 	    b->rdprail_shell_context) {
 		if (activate->windowId && activate->enabled) {
-			surface = rdp_rail_lookup_order_surface(peer_ctx,
-								activate->windowId,
-								NULL);
-			if (!surface)
+			surface = rdp_id_manager_lookup(&peer_ctx->windowId,
+							activate->windowId);
+			if (surface)
+				surface = rdp_rail_get_root_surface(surface);
+			else
 				rdp_debug_error(b, "Client: ClientActivate: WindowId:0x%x is not found.\n",
 						activate->windowId);
 		}
-		api->request_window_activate(b->rdprail_shell_context,
-					     peer_ctx->item.seat,
-					     surface);
+		/* Already focused. Activating the root would take the focus
+		   from a popup and close it. */
+		focus = rdp_rail_get_keyboard_focus(peer_ctx);
+		if (surface && focus &&
+		    rdp_rail_get_root_surface(focus) == surface) {
+			rdp_debug_verbose(b, "Client: ClientActivate: WindowId:0x%x has keyboard focus in its tree\n",
+					  activate->windowId);
+		} else {
+			api->request_window_activate(b->rdprail_shell_context,
+						     peer_ctx->item.seat,
+						     surface);
+		}
 	}
 
 	free(data);
