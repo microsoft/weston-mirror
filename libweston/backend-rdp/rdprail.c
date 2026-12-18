@@ -105,6 +105,55 @@ struct rdp_rail_dispatch_data {
 		rdp_dispatch_task_to_display_loop(peer_ctx, callback, &dispatch_data->task_base); \
 	}
 
+/* The surface whose window owns this surface's window: the surface of
+   its view's transform parent. Core sets that for sub-surfaces and
+   libweston-desktop for popups, and both clear it when the parent view
+   goes away. */
+static struct weston_surface *
+rdp_rail_get_owner_surface(struct weston_surface *surface)
+{
+	struct weston_view *view;
+
+	if (wl_list_empty(&surface->views))
+		return NULL;
+
+	/* the first view, as everywhere else here */
+	view = wl_container_of(surface->views.next, view, surface_link);
+	if (!view->geometry.parent)
+		return NULL;
+
+	return view->geometry.parent->surface;
+}
+
+/* Nearest owner up the chain that has a RAIL window, or NULL. */
+static struct weston_surface *
+rdp_rail_get_owner_window_surface(struct weston_surface *surface)
+{
+	struct weston_surface_rail_state *rail_state;
+
+	while ((surface = rdp_rail_get_owner_surface(surface))) {
+		rail_state = surface->backend_state;
+		if (rail_state && rail_state->isWindowCreated)
+			return surface;
+	}
+
+	return NULL;
+}
+
+static uint32_t
+rdp_rail_get_owner_window_id(struct weston_surface *surface)
+{
+	struct weston_surface *owner;
+	struct weston_surface_rail_state *rail_state;
+
+	owner = rdp_rail_get_owner_window_surface(surface);
+	if (!owner)
+		return RDP_RAIL_DESKTOP_WINDOW_ID;
+
+	rail_state = owner->backend_state;
+	return rail_state->window_id;
+}
+
 #ifdef HAVE_FREERDP_RDPAPPLIST_H
 static void
 applist_client_Caps_callback(bool freeOnly, void *arg)
@@ -1571,10 +1620,7 @@ rdp_rail_create_window(struct wl_listener *listener, void *data)
 	wl_signal_add(&surface->destroy_signal, &rail_state->destroy_listener);
 
 	if (surface->role_name != NULL) {
-		if (strcmp(surface->role_name, "wl_subsurface") == 0) {
-			rail_state->parent_surface = weston_surface_get_main_surface(surface);
-			assert(surface != rail_state->parent_surface);
-		} else if (strcmp(surface->role_name, "wl_pointer-cursor") == 0) {
+		if (strcmp(surface->role_name, "wl_pointer-cursor") == 0) {
 			rail_state->isCursor = true;
 		}
 	}
@@ -1661,15 +1707,7 @@ rdp_rail_create_window(struct wl_listener *listener, void *data)
 	window_state_order.extendedStyle = WS_EX_LAYERED;
 
 	window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
-	if (rail_state->parent_surface &&
-	    rail_state->parent_surface->backend_state) {
-		struct weston_surface_rail_state *parent_rail_state =
-			rail_state->parent_surface->backend_state;
-
-		window_state_order.ownerWindowId = parent_rail_state->window_id;
-	} else {
-		window_state_order.ownerWindowId = RDP_RAIL_DESKTOP_WINDOW_ID;
-	}
+	window_state_order.ownerWindowId = rdp_rail_get_owner_window_id(surface);
 
 	/* window is created with hidden and no taskbar icon always, and
 	   it become visbile when window has some contents to show. */
@@ -1734,7 +1772,7 @@ rdp_rail_create_window(struct wl_listener *listener, void *data)
 				     &window_state_order);
 	update->EndPaint(update->context);
 
-	rail_state->parent_window_id = window_state_order.ownerWindowId;
+	rail_state->owner_window_id = window_state_order.ownerWindowId;
 	rail_state->pos = pos;
 	rail_state->clientPos = clientPos;
 	rail_state->window_margin_left = window_margin_left;
@@ -2005,6 +2043,8 @@ rdp_rail_update_window(struct weston_surface *surface,
 	RECTANGLE_16 window_vis;
 	uint32_t window_margin_top = 0, window_margin_left = 0;
 	uint32_t window_margin_right = 0, window_margin_bottom = 0;
+	uint32_t owner_window_id;
+	bool owner_changed;
 	int numViews;
 	struct weston_view *view;
 	uint32_t window_id;
@@ -2026,12 +2066,6 @@ rdp_rail_update_window(struct weston_surface *surface,
 		return 0;
 
 	if (surface->role_name != NULL) {
-		if (!rail_state->parent_surface) {
-			if (strcmp(surface->role_name, "wl_subsurface") == 0) {
-				rail_state->parent_surface = weston_surface_get_main_surface(surface);
-				assert(surface != rail_state->parent_surface);
-			}
-		}
 		if (!rail_state->isCursor) {
 			if (strcmp(surface->role_name, "wl_pointer-cursor") == 0) {
 				rdp_debug_error(b, "!!!cursor role is added after creation - WindowId:0x%x\n", window_id);
@@ -2196,6 +2230,10 @@ rdp_rail_update_window(struct weston_surface *surface,
 		rail_state->output_scale = surface->output->current_scale;
 	}
 
+	/* The owner can change without any other change. */
+	owner_window_id = rdp_rail_get_owner_window_id(surface);
+	owner_changed = rail_state->owner_window_id != owner_window_id;
+
 	/* Adjust the Windows size and position on the screen */
 	if (rail_state->clientPos.x != newClientPos.x ||
 	    rail_state->clientPos.y != newClientPos.y ||
@@ -2203,26 +2241,22 @@ rdp_rail_update_window(struct weston_surface *surface,
 	    rail_state->clientPos.height != newClientPos.height ||
 	    rail_state->showState != rail_state->showState_requested ||
 	    rail_state->get_label != surface->get_label ||
+	    owner_changed ||
 	    rail_state->forceUpdateWindowState) {
   		window_order_info.windowId = window_id;
 		window_order_info.fieldFlags =
 			WINDOW_ORDER_TYPE_WINDOW;
 
-		if (rail_state->parent_surface &&
-		    rail_state->parent_surface->backend_state) {
-			struct weston_surface_rail_state *parent_rail_state =
-				rail_state->parent_surface->backend_state;
-			if (rail_state->parent_window_id != parent_rail_state->window_id) {
-				window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
+		if (owner_changed) {
+			window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
 
-				window_state_order.ownerWindowId = parent_rail_state->window_id;
+			window_state_order.ownerWindowId = owner_window_id;
 
-				rail_state->parent_window_id = parent_rail_state->window_id;
+			rail_state->owner_window_id = owner_window_id;
 
-				rdp_debug_verbose(b, "WindowUpdate(0x%x - parent window id:%x)\n",
-						  window_id,
-						  rail_state->parent_window_id);
-			}
+			rdp_debug_verbose(b, "WindowUpdate(0x%x - owner window id:%x)\n",
+					  window_id,
+					  rail_state->owner_window_id);
 		}
 
 		if (rail_state->showState != rail_state->showState_requested) {
@@ -2272,10 +2306,11 @@ rdp_rail_update_window(struct weston_surface *surface,
 		}
 
 		if (rail_state->forceUpdateWindowState ||
-		    rail_state->get_label != surface->get_label) {
+		    rail_state->get_label != surface->get_label ||
+		    owner_changed) {
 			window_order_info.fieldFlags |=
 				WINDOW_ORDER_FIELD_TASKBAR_BUTTON;
-			if (rail_state->parent_surface ||
+			if (owner_window_id != RDP_RAIL_DESKTOP_WINDOW_ID ||
 			    (surface->get_label == NULL))
 				window_state_order.TaskbarButton = 1;
 			else
@@ -4350,8 +4385,8 @@ rdp_rail_dump_window_iter(void *element, void *data)
 			fprintf(fp, "        [%d]: (%d, %d) - (%d, %d)\n",
 				n, rects[n].x1, rects[n].y1, rects[n].x2, rects[n].y2);
 	}
-	fprintf(fp, "    parent_surface:%p, isCursor:%d, isWindowCreated:%d\n",
-		rail_state->parent_surface, rail_state->isCursor, rail_state->isWindowCreated);
+	fprintf(fp, "    owner_window_id:0x%x, isCursor:%d, isWindowCreated:%d\n",
+		rail_state->owner_window_id, rail_state->isCursor, rail_state->isWindowCreated);
 	fprintf(fp, "    showState:%s, showState_requested:%s\n",
 		rdp_showstate_to_string(rail_state->showState),
 		rdp_showstate_to_string(rail_state->showState_requested));

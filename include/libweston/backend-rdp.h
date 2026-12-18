@@ -235,8 +235,7 @@ struct weston_surface_rail_state {
 	pixman_region32_t damage;
 	struct weston_output *output;
 	int32_t output_scale;
-	struct weston_surface *parent_surface;
-	uint32_t parent_window_id;
+	uint32_t owner_window_id;
 	bool isCursor;
 	bool isWindowCreated;
 	bool isWindowSnapped;
