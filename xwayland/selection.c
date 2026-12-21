@@ -381,7 +381,9 @@ weston_wm_handle_selection_notify(struct weston_wm *wm,
 		return;
 
 	if (selection_notify->property == XCB_ATOM_NONE) {
-		/* convert selection failed */
+		/* Conversion failed, give the waiting reader EOF. */
+		if (selection_notify->target != wm->atom.targets)
+			weston_wm_selection_transfer_end(wm);
 	} else if (selection_notify->target == wm->atom.targets) {
 		weston_wm_get_selection_targets(wm);
 	} else {
