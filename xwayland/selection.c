@@ -43,6 +43,9 @@
 #define wm_log(...) do {} while (0)
 #endif
 
+static void
+weston_wm_selection_transfer_next(struct weston_wm *wm);
+
 /* Stop writing the current reply to the reader. */
 static void
 weston_wm_selection_transfer_drop_reply(struct weston_wm *wm)
@@ -68,7 +71,7 @@ weston_wm_selection_transfer_close_reader(struct weston_wm *wm)
 }
 
 /* End the transfer to the Wayland reader: stop writing and close its fd,
- * so it sees EOF. */
+ * so it sees EOF. Then start the next queued read. */
 static void
 weston_wm_selection_transfer_end(struct weston_wm *wm)
 {
@@ -78,6 +81,7 @@ weston_wm_selection_transfer_end(struct weston_wm *wm)
 	weston_wm_selection_transfer_close_reader(wm);
 	transfer->state = XWM_SELECTION_TRANSFER_NONE;
 	transfer->reply = XWM_SELECTION_REPLY_NONE;
+	weston_wm_selection_transfer_next(wm);
 }
 
 /* Done with the current INCR chunk: delete the property to ask the owner
@@ -198,7 +202,7 @@ data_source_accept(struct weston_data_source *source,
 }
 
 /* Ask the owner of selection for its data and write the reply to fd. */
-void
+static void
 weston_wm_selection_transfer_start(struct weston_wm *wm,
 				   xcb_atom_t selection, int fd)
 {
@@ -221,15 +225,64 @@ weston_wm_selection_transfer_start(struct weston_wm *wm,
 	transfer->fd = fd;
 }
 
-/* The owner of selection changed or went away. A transfer that still
- * needs the previous owner ends: that owner may be gone, and the TARGETS
- * conversion for a new owner uses the same property. A whole reply that
- * is already here is written out. */
+/* A read that waits for the transfer in progress to end */
+struct xwm_selection_read {
+	struct wl_list link;
+	xcb_atom_t selection;
+	int fd;
+};
+
+/* Give a queued reader EOF and drop it from the queue. */
+static void
+weston_wm_selection_read_close(struct xwm_selection_read *queued)
+{
+	close(queued->fd);
+	wl_list_remove(&queued->link);
+	free(queued);
+}
+
+/* Give the queued readers of selection EOF. */
+static void
+weston_wm_selection_reads_close(struct weston_wm *wm, xcb_atom_t selection)
+{
+	struct xwm_selection_read *queued, *tmp;
+
+	wl_list_for_each_safe(queued, tmp, &wm->selection_reads, link)
+		if (queued->selection == selection)
+			weston_wm_selection_read_close(queued);
+}
+
+/* Write selection to fd now, or once the transfer in progress ends. */
+void
+weston_wm_selection_read(struct weston_wm *wm, xcb_atom_t selection, int fd)
+{
+	struct xwm_selection_read *queued;
+
+	if (wm->selection_transfer.state == XWM_SELECTION_TRANSFER_NONE) {
+		weston_wm_selection_transfer_start(wm, selection, fd);
+		return;
+	}
+
+	queued = zalloc(sizeof *queued);
+	if (!queued) {
+		close(fd);
+		return;
+	}
+	queued->selection = selection;
+	queued->fd = fd;
+	wl_list_insert(wm->selection_reads.prev, &queued->link);
+}
+
+/* The owner of selection changed or went away. Its queued readers get
+ * EOF, and a transfer that still needs the previous owner ends: that
+ * owner may be gone, and the TARGETS conversion for a new owner uses the
+ * same property. A whole reply that is already here is written out. */
 void
 weston_wm_selection_owner_changed(struct weston_wm *wm, xcb_atom_t selection)
 {
 	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
 
+	weston_wm_selection_reads_close(wm, selection);
 	if (transfer->state != XWM_SELECTION_TRANSFER_NONE &&
 	    transfer->selection == selection &&
 	    transfer->reply != XWM_SELECTION_REPLY_WHOLE)
@@ -244,7 +297,50 @@ data_source_send(struct weston_data_source *base,
 	struct weston_wm *wm = source->wm;
 
 	if (strcmp(mime_type, "text/plain;charset=utf-8") == 0)
-		weston_wm_selection_transfer_start(wm, wm->atom.clipboard, fd);
+		weston_wm_selection_read(wm, wm->atom.clipboard, fd);
+}
+
+/* Whether a queued read of selection may still ask its owner. Once a
+ * Wayland client has set the clipboard, the XWM owns it and must not
+ * ask itself. The XWM never owns XdndSelection, and the drag source is
+ * gone from the seat by the time the target reads, so a queued drag and
+ * drop read relies on weston_wm_selection_owner_changed() instead. */
+static bool
+weston_wm_selection_read_may_start(struct weston_wm *wm, xcb_atom_t selection)
+{
+	struct weston_seat *seat;
+
+	if (selection != wm->atom.clipboard)
+		return true;
+
+	seat = weston_wm_pick_seat(wm);
+	return seat && seat->selection_data_source &&
+	       seat->selection_data_source->send == data_source_send;
+}
+
+/* Start the oldest queued read whose selection still belongs to an X11
+ * client. Readers skipped on the way get EOF. */
+static void
+weston_wm_selection_transfer_next(struct weston_wm *wm)
+{
+	struct xwm_selection_read *queued;
+	xcb_atom_t selection;
+	int fd;
+
+	while (!wl_list_empty(&wm->selection_reads)) {
+		queued = wl_container_of(wm->selection_reads.next,
+					 queued, link);
+		selection = queued->selection;
+		fd = queued->fd;
+		wl_list_remove(&queued->link);
+		free(queued);
+
+		if (weston_wm_selection_read_may_start(wm, selection)) {
+			weston_wm_selection_transfer_start(wm, selection, fd);
+			return;
+		}
+		close(fd);
+	}
 }
 
 static void
@@ -877,6 +973,7 @@ weston_wm_selection_init(struct weston_wm *wm)
 
 	wm->selection_request.requestor = XCB_NONE;
 	wm->selection_transfer.fd = -1;
+	wl_list_init(&wm->selection_reads);
 
 	values[0] = XCB_EVENT_MASK_PROPERTY_CHANGE;
 	wm->selection_window = xcb_generate_id(wm->conn);
@@ -919,4 +1016,15 @@ weston_wm_selection_init(struct weston_wm *wm)
 	wl_signal_add(&wm->server->compositor->seat_created_signal,
 		      &wm->seat_create_listener);
 	maybe_reassign_selection_seat(wm);
+}
+
+/* Readers waiting on the XWM get EOF when it goes away. */
+void
+weston_wm_selection_fini(struct weston_wm *wm)
+{
+	struct xwm_selection_read *queued, *tmp;
+
+	wl_list_for_each_safe(queued, tmp, &wm->selection_reads, link)
+		weston_wm_selection_read_close(queued);
+	weston_wm_selection_transfer_end(wm);
 }

@@ -102,6 +102,7 @@ struct weston_wm {
 	xcb_window_t selection_window;
 	xcb_window_t selection_owner;
 	struct xwm_selection_transfer selection_transfer;
+	struct wl_list selection_reads;	/* xwm_selection_read::link */
 	/* Transfer from Wayland to an X11 requestor */
 	int incr;
 	int data_source_fd;
@@ -199,12 +200,13 @@ get_atom_name(xcb_connection_t *c, xcb_atom_t atom);
 
 void
 weston_wm_selection_init(struct weston_wm *wm);
+void
+weston_wm_selection_fini(struct weston_wm *wm);
 int
 weston_wm_handle_selection_event(struct weston_wm *wm,
 				 xcb_generic_event_t *event);
 void
-weston_wm_selection_transfer_start(struct weston_wm *wm,
-				   xcb_atom_t selection, int fd);
+weston_wm_selection_read(struct weston_wm *wm, xcb_atom_t selection, int fd);
 void
 weston_wm_selection_owner_changed(struct weston_wm *wm, xcb_atom_t selection);
 

@@ -90,7 +90,7 @@ data_source_send(struct weston_data_source *base,
 
 	weston_log("got send, %s\n", mime_type);
 
-	weston_wm_selection_transfer_start(wm, wm->atom.xdnd_selection, fd);
+	weston_wm_selection_read(wm, wm->atom.xdnd_selection, fd);
 }
 
 static void
