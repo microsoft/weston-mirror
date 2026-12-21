@@ -84,6 +84,7 @@ writable_callback(int fd, uint32_t mask, void *data)
 			xcb_delete_property(wm->conn,
 					    wm->selection_window,
 					    wm->atom.wl_selection);
+			xcb_flush(wm->conn);
 		} else {
 			weston_log("transfer write complete\n");
 			close(fd);
