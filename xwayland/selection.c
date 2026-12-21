@@ -109,6 +109,11 @@ writable_callback(int fd, uint32_t mask, void *data)
 		transfer->property_start;
 
 	len = write(fd, property + transfer->property_start, remainder);
+	if (len == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+		/* The pipe is full. Keep the reply and wait for the fd to
+		 * become writable. */
+		return 1;
+	}
 	if (len == -1) {
 		weston_log("write error to target fd:%d start:%d reminder:%d %s\n",
 			   fd, transfer->property_start, remainder, strerror(errno));
