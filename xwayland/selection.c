@@ -117,7 +117,15 @@ writable_callback(int fd, uint32_t mask, void *data)
 	if (len == -1) {
 		weston_log("write error to target fd:%d start:%d reminder:%d %s\n",
 			   fd, transfer->property_start, remainder, strerror(errno));
-		weston_wm_selection_transfer_end(wm);
+		if (transfer->reply == XWM_SELECTION_REPLY_INCR) {
+			/* Let the owner finish, weston_wm_get_incr_chunk()
+			 * drops the rest. */
+			weston_wm_incr_chunk_done(wm);
+			weston_wm_selection_transfer_close_reader(wm);
+			transfer->state = XWM_SELECTION_TRANSFER_DRAIN;
+		} else {
+			weston_wm_selection_transfer_end(wm);
+		}
 		return 1;
 	}
 
@@ -184,14 +192,18 @@ weston_wm_get_incr_chunk(struct weston_wm *wm)
 		free(logstr);
 	}
 
-	if (xcb_get_property_value_length(reply) > 0) {
-		/* reply's ownership is transferred to wm, which is responsible
-		 * for freeing it */
-		weston_wm_write_property(wm, reply);
-	} else {
+	if (xcb_get_property_value_length(reply) == 0) {
 		weston_log("transfer write complete (zero size reply)\n");
 		weston_wm_selection_transfer_end(wm);
 		free(reply);
+	} else if (wm->selection_transfer.state == XWM_SELECTION_TRANSFER_DRAIN) {
+		/* The reader is gone, drop the chunk. */
+		free(reply);
+		weston_wm_incr_chunk_done(wm);
+	} else {
+		/* reply's ownership is transferred to wm, which is responsible
+		 * for freeing it */
+		weston_wm_write_property(wm, reply);
 	}
 }
 

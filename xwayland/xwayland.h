@@ -59,6 +59,7 @@ struct weston_xserver {
 enum xwm_selection_transfer_state {
 	XWM_SELECTION_TRANSFER_NONE,
 	XWM_SELECTION_TRANSFER_ACTIVE,	/* reader is on fd */
+	XWM_SELECTION_TRANSFER_DRAIN,	/* reader gone, INCR chunks dropped */
 };
 
 /* The owner's reply to the conversion */
