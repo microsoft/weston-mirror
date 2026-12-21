@@ -56,6 +56,29 @@ struct weston_xserver {
 	struct weston_log_scope *wm_debug;
 };
 
+enum xwm_selection_transfer_state {
+	XWM_SELECTION_TRANSFER_NONE,
+	XWM_SELECTION_TRANSFER_ACTIVE,	/* reader is on fd */
+};
+
+/* The owner's reply to the conversion */
+enum xwm_selection_reply {
+	XWM_SELECTION_REPLY_NONE,	/* not here yet */
+	XWM_SELECTION_REPLY_WHOLE,
+	XWM_SELECTION_REPLY_INCR,
+};
+
+/* Transfer of an X11 selection to a Wayland reader */
+struct xwm_selection_transfer {
+	enum xwm_selection_transfer_state state;
+	enum xwm_selection_reply reply;
+	xcb_atom_t selection;
+	int fd;
+	struct wl_event_source *source;		/* fd writable */
+	xcb_get_property_reply_t *property_reply;	/* being written */
+	int property_start;
+};
+
 struct weston_wm {
 	xcb_connection_t *conn;
 	const xcb_query_extension_reply_t *xfixes;
@@ -78,11 +101,11 @@ struct weston_wm {
 
 	xcb_window_t selection_window;
 	xcb_window_t selection_owner;
+	struct xwm_selection_transfer selection_transfer;
+	/* Transfer from Wayland to an X11 requestor */
 	int incr;
 	int data_source_fd;
 	struct wl_event_source *property_source;
-	xcb_get_property_reply_t *property_reply;
-	int property_start;
 	struct wl_array source_data;
 	xcb_selection_request_event_t selection_request;
 	xcb_atom_t selection_target;
@@ -179,6 +202,11 @@ weston_wm_selection_init(struct weston_wm *wm);
 int
 weston_wm_handle_selection_event(struct weston_wm *wm,
 				 xcb_generic_event_t *event);
+void
+weston_wm_selection_transfer_start(struct weston_wm *wm,
+				   xcb_atom_t selection, int fd);
+void
+weston_wm_selection_owner_changed(struct weston_wm *wm, xcb_atom_t selection);
 
 struct weston_wm *
 weston_wm_create(struct weston_xserver *wxs, int fd);

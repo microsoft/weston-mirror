@@ -43,52 +43,86 @@
 #define wm_log(...) do {} while (0)
 #endif
 
+/* Stop writing the current reply to the reader. */
+static void
+weston_wm_selection_transfer_drop_reply(struct weston_wm *wm)
+{
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
+
+	free(transfer->property_reply);
+	transfer->property_reply = NULL;
+	if (transfer->source)
+		wl_event_source_remove(transfer->source);
+	transfer->source = NULL;
+}
+
+/* Close the reader's fd, so it sees EOF. */
+static void
+weston_wm_selection_transfer_close_reader(struct weston_wm *wm)
+{
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
+
+	if (transfer->fd >= 0)
+		close(transfer->fd);
+	transfer->fd = -1;
+}
+
+/* End the transfer to the Wayland reader: stop writing and close its fd,
+ * so it sees EOF. */
+static void
+weston_wm_selection_transfer_end(struct weston_wm *wm)
+{
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
+
+	weston_wm_selection_transfer_drop_reply(wm);
+	weston_wm_selection_transfer_close_reader(wm);
+	transfer->state = XWM_SELECTION_TRANSFER_NONE;
+	transfer->reply = XWM_SELECTION_REPLY_NONE;
+}
+
+/* Done with the current INCR chunk: delete the property to ask the owner
+ * for the next one. */
+static void
+weston_wm_incr_chunk_done(struct weston_wm *wm)
+{
+	weston_wm_selection_transfer_drop_reply(wm);
+	xcb_delete_property(wm->conn,
+			    wm->selection_window,
+			    wm->atom.wl_selection);
+	xcb_flush(wm->conn);
+}
+
 static int
 writable_callback(int fd, uint32_t mask, void *data)
 {
 	struct weston_wm *wm = data;
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
 	unsigned char *property;
 	int len, remainder;
 
-	property = xcb_get_property_value(wm->property_reply);
-	remainder = xcb_get_property_value_length(wm->property_reply) -
-		wm->property_start;
+	property = xcb_get_property_value(transfer->property_reply);
+	remainder = xcb_get_property_value_length(transfer->property_reply) -
+		transfer->property_start;
 
-	len = write(fd, property + wm->property_start, remainder);
+	len = write(fd, property + transfer->property_start, remainder);
 	if (len == -1) {
-		free(wm->property_reply);
-		wm->property_reply = NULL;
-		if (wm->property_source)
-			wl_event_source_remove(wm->property_source);
-		wm->property_source = NULL;
 		weston_log("write error to target fd:%d start:%d reminder:%d %s\n",
-			   fd, wm->property_start, remainder, strerror(errno));
-		close(fd);
-		wm->data_source_fd = -1;
+			   fd, transfer->property_start, remainder, strerror(errno));
+		weston_wm_selection_transfer_end(wm);
 		return 1;
 	}
 
 	weston_log("wrote fd:%d %d (chunk size %d) of %d bytes\n",
-		fd, wm->property_start + len,
-		len, xcb_get_property_value_length(wm->property_reply));
+		fd, transfer->property_start + len,
+		len, xcb_get_property_value_length(transfer->property_reply));
 
-	wm->property_start += len;
+	transfer->property_start += len;
 	if (len == remainder) {
-		free(wm->property_reply);
-		wm->property_reply = NULL;
-		if (wm->property_source)
-			wl_event_source_remove(wm->property_source);
-		wm->property_source = NULL;
-
-		if (wm->incr) {
-			xcb_delete_property(wm->conn,
-					    wm->selection_window,
-					    wm->atom.wl_selection);
-			xcb_flush(wm->conn);
+		if (transfer->reply == XWM_SELECTION_REPLY_INCR) {
+			weston_wm_incr_chunk_done(wm);
 		} else {
 			weston_log("transfer write complete\n");
-			close(fd);
-			wm->data_source_fd = -1;
+			weston_wm_selection_transfer_end(wm);
 		}
 	}
 
@@ -98,14 +132,16 @@ writable_callback(int fd, uint32_t mask, void *data)
 static void
 weston_wm_write_property(struct weston_wm *wm, xcb_get_property_reply_t *reply)
 {
-	wm->property_start = 0;
-	wm->property_reply = reply;
-	writable_callback(wm->data_source_fd, WL_EVENT_WRITABLE, wm);
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
 
-	if (wm->property_reply)
-		wm->property_source =
+	transfer->property_start = 0;
+	transfer->property_reply = reply;
+	writable_callback(transfer->fd, WL_EVENT_WRITABLE, wm);
+
+	if (transfer->property_reply)
+		transfer->source =
 			wl_event_loop_add_fd(wm->server->loop,
-					     wm->data_source_fd,
+					     transfer->fd,
 					     WL_EVENT_WRITABLE,
 					     writable_callback, wm);
 }
@@ -145,8 +181,7 @@ weston_wm_get_incr_chunk(struct weston_wm *wm)
 		weston_wm_write_property(wm, reply);
 	} else {
 		weston_log("transfer write complete (zero size reply)\n");
-		close(wm->data_source_fd);
-		wm->data_source_fd = -1;
+		weston_wm_selection_transfer_end(wm);
 		free(reply);
 	}
 }
@@ -162,6 +197,45 @@ data_source_accept(struct weston_data_source *source,
 {
 }
 
+/* Ask the owner of selection for its data and write the reply to fd. */
+void
+weston_wm_selection_transfer_start(struct weston_wm *wm,
+				   xcb_atom_t selection, int fd)
+{
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
+
+	/* Get data for the utf8_string target */
+	xcb_convert_selection(wm->conn,
+			      wm->selection_window,
+			      selection,
+			      wm->atom.utf8_string,
+			      wm->atom.wl_selection,
+			      XCB_TIME_CURRENT_TIME);
+
+	xcb_flush(wm->conn);
+
+	fcntl(fd, F_SETFL, O_WRONLY | O_NONBLOCK);
+	transfer->state = XWM_SELECTION_TRANSFER_ACTIVE;
+	transfer->reply = XWM_SELECTION_REPLY_NONE;
+	transfer->selection = selection;
+	transfer->fd = fd;
+}
+
+/* The owner of selection changed or went away. A transfer that still
+ * needs the previous owner ends: that owner may be gone, and the TARGETS
+ * conversion for a new owner uses the same property. A whole reply that
+ * is already here is written out. */
+void
+weston_wm_selection_owner_changed(struct weston_wm *wm, xcb_atom_t selection)
+{
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
+
+	if (transfer->state != XWM_SELECTION_TRANSFER_NONE &&
+	    transfer->selection == selection &&
+	    transfer->reply != XWM_SELECTION_REPLY_WHOLE)
+		weston_wm_selection_transfer_end(wm);
+}
+
 static void
 data_source_send(struct weston_data_source *base,
 		 const char *mime_type, int32_t fd)
@@ -169,20 +243,8 @@ data_source_send(struct weston_data_source *base,
 	struct x11_data_source *source = (struct x11_data_source *) base;
 	struct weston_wm *wm = source->wm;
 
-	if (strcmp(mime_type, "text/plain;charset=utf-8") == 0) {
-		/* Get data for the utf8_string target */
-		xcb_convert_selection(wm->conn,
-				      wm->selection_window,
-				      wm->atom.clipboard,
-				      wm->atom.utf8_string,
-				      wm->atom.wl_selection,
-				      XCB_TIME_CURRENT_TIME);
-
-		xcb_flush(wm->conn);
-
-		fcntl(fd, F_SETFL, O_WRONLY | O_NONBLOCK);
-		wm->data_source_fd = fd;
-	}
+	if (strcmp(mime_type, "text/plain;charset=utf-8") == 0)
+		weston_wm_selection_transfer_start(wm, wm->atom.clipboard, fd);
 }
 
 static void
@@ -292,10 +354,10 @@ weston_wm_get_selection_data(struct weston_wm *wm)
 	if (reply == NULL) {
 		return;
 	} else if (reply->type == wm->atom.incr) {
-		wm->incr = 1;
+		wm->selection_transfer.reply = XWM_SELECTION_REPLY_INCR;
 		free(reply);
 	} else {
-		wm->incr = 0;
+		wm->selection_transfer.reply = XWM_SELECTION_REPLY_WHOLE;
 		/* reply's ownership is transferred to wm, which is responsible
 		 * for freeing it */
 		weston_wm_write_property(wm, reply);
@@ -308,6 +370,15 @@ weston_wm_handle_selection_notify(struct weston_wm *wm,
 {
 	xcb_selection_notify_event_t *selection_notify =
 		(xcb_selection_notify_event_t *) event;
+	struct xwm_selection_transfer *transfer = &wm->selection_transfer;
+
+	/* A data reply is for the transfer that waits for one, on the same
+	 * selection. Others come late, for a transfer that has ended. */
+	if (selection_notify->target != wm->atom.targets &&
+	    (transfer->state != XWM_SELECTION_TRANSFER_ACTIVE ||
+	     transfer->reply != XWM_SELECTION_REPLY_NONE ||
+	     selection_notify->selection != transfer->selection))
+		return;
 
 	if (selection_notify->property == XCB_ATOM_NONE) {
 		/* convert selection failed */
@@ -580,7 +651,7 @@ weston_wm_handle_selection_property_notify(struct weston_wm *wm,
 	if (property_notify->window == wm->selection_window) {
 		if (property_notify->state == XCB_PROPERTY_NEW_VALUE &&
 		    property_notify->atom == wm->atom.wl_selection &&
-		    wm->incr)
+		    wm->selection_transfer.reply == XWM_SELECTION_REPLY_INCR)
 			weston_wm_get_incr_chunk(wm);
 		return 1;
 	} else if (property_notify->window == wm->selection_request.requestor) {
@@ -652,6 +723,10 @@ weston_wm_handle_xfixes_selection_notify(struct weston_wm *wm,
 	weston_log("xfixes selection notify event: owner %d\n",
 	       xfixes_selection_notify->owner);
 
+	/* Unless the XWM took it, the clipboard has a new owner or none. */
+	if (xfixes_selection_notify->owner != wm->selection_window)
+		weston_wm_selection_owner_changed(wm, wm->atom.clipboard);
+
 	if (xfixes_selection_notify->owner == XCB_WINDOW_NONE) {
 		if (!seat)
 			return 1;
@@ -680,7 +755,6 @@ weston_wm_handle_xfixes_selection_notify(struct weston_wm *wm,
 		return 1;
 	}
 
-	wm->incr = 0;
 	xcb_convert_selection(wm->conn, wm->selection_window,
 			      wm->atom.clipboard,
 			      wm->atom.targets,
@@ -800,6 +874,7 @@ weston_wm_selection_init(struct weston_wm *wm)
 	wl_list_init(&wm->seat_destroy_listener.link);
 
 	wm->selection_request.requestor = XCB_NONE;
+	wm->selection_transfer.fd = -1;
 
 	values[0] = XCB_EVENT_MASK_PROPERTY_CHANGE;
 	wm->selection_window = xcb_generate_id(wm->conn);

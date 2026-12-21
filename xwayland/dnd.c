@@ -90,18 +90,7 @@ data_source_send(struct weston_data_source *base,
 
 	weston_log("got send, %s\n", mime_type);
 
-	/* Get data for the utf8_string target */
-	xcb_convert_selection(wm->conn,
-			      wm->selection_window,
-			      wm->atom.xdnd_selection,
-			      wm->atom.utf8_string,
-			      wm->atom.wl_selection,
-			      XCB_TIME_CURRENT_TIME);
-
-	xcb_flush(wm->conn);
-
-	fcntl(fd, F_SETFL, O_WRONLY | O_NONBLOCK);
-	wm->data_source_fd = fd;
+	weston_wm_selection_transfer_start(wm, wm->atom.xdnd_selection, fd);
 }
 
 static void
@@ -194,6 +183,7 @@ weston_wm_handle_dnd_event(struct weston_wm *wm,
 
 		weston_log("XdndSelection owner: %d!\n",
 			   xfixes_selection_notify->owner);
+		weston_wm_selection_owner_changed(wm, wm->atom.xdnd_selection);
 		return 1;
 	}
 
