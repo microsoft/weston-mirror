@@ -105,6 +105,123 @@ struct rdp_rail_dispatch_data {
 		rdp_dispatch_task_to_display_loop(peer_ctx, callback, &dispatch_data->task_base); \
 	}
 
+/* The surface whose window owns this surface's window: the surface of
+   its view's transform parent. Core sets that for sub-surfaces and
+   libweston-desktop for popups, and both clear it when the parent view
+   goes away. */
+static struct weston_surface *
+rdp_rail_get_owner_surface(struct weston_surface *surface)
+{
+	struct weston_view *view;
+
+	if (wl_list_empty(&surface->views))
+		return NULL;
+
+	/* the first view, as everywhere else here */
+	view = wl_container_of(surface->views.next, view, surface_link);
+	if (!view->geometry.parent)
+		return NULL;
+
+	return view->geometry.parent->surface;
+}
+
+/* Nearest owner up the chain that has a RAIL window, or NULL. */
+static struct weston_surface *
+rdp_rail_get_owner_window_surface(struct weston_surface *surface)
+{
+	struct weston_surface_rail_state *rail_state;
+
+	while ((surface = rdp_rail_get_owner_surface(surface))) {
+		rail_state = surface->backend_state;
+		if (rail_state && rail_state->isWindowCreated)
+			return surface;
+	}
+
+	return NULL;
+}
+
+static uint32_t
+rdp_rail_get_owner_window_id(struct weston_surface *surface)
+{
+	struct weston_surface *owner;
+	struct weston_surface_rail_state *rail_state;
+
+	owner = rdp_rail_get_owner_window_surface(surface);
+	if (!owner)
+		return RDP_RAIL_DESKTOP_WINDOW_ID;
+
+	rail_state = owner->backend_state;
+	return rail_state->window_id;
+}
+
+/* Top of the owner chain: the toplevel of a popup or sub-surface. */
+static struct weston_surface *
+rdp_rail_get_root_surface(struct weston_surface *surface)
+{
+	struct weston_surface *owner;
+
+	while ((owner = rdp_rail_get_owner_window_surface(surface)))
+		surface = owner;
+
+	return surface;
+}
+
+static struct weston_surface *
+rdp_rail_get_keyboard_focus(RdpPeerContext *peer_ctx)
+{
+	struct weston_keyboard *keyboard = NULL;
+
+	if (peer_ctx->item.seat)
+		keyboard = weston_seat_get_keyboard(peer_ctx->item.seat);
+	if (!keyboard)
+		return NULL;
+
+	return keyboard->focus;
+}
+
+/* Surface a client window order acts on. A sub-surface's window is part
+   of its main surface, so orders on it act on the main surface. */
+static struct weston_surface *
+rdp_rail_lookup_order_surface(RdpPeerContext *peer_ctx, uint32_t window_id,
+			      struct weston_surface **window_surface)
+{
+	struct weston_surface *surface;
+	struct weston_surface *main_surface;
+	struct weston_surface_rail_state *rail_state;
+
+	surface = rdp_id_manager_lookup(&peer_ctx->windowId, window_id);
+	if (window_surface)
+		*window_surface = surface;
+	if (!surface)
+		return NULL;
+
+	/* NULL if the sub-surface lost its parent */
+	main_surface = weston_surface_get_main_surface(surface);
+	if (!main_surface)
+		return surface;
+	rail_state = main_surface->backend_state;
+	if (!rail_state || !rail_state->isWindowCreated)
+		return surface;
+
+	return main_surface;
+}
+
+/* Force an update of window_surface, the sub-surface whose window a
+   move or snap was for, in case its main surface did not move. */
+static void
+rdp_rail_force_update_order_window(struct weston_surface *surface,
+				   struct weston_surface *window_surface)
+{
+	struct weston_surface_rail_state *rail_state;
+
+	if (window_surface == surface)
+		return;
+
+	rail_state = window_surface->backend_state;
+	rail_state->forceUpdateWindowState = true;
+	rdp_rail_schedule_update_window(NULL, window_surface);
+}
+
 #ifdef HAVE_FREERDP_RDPAPPLIST_H
 static void
 applist_client_Caps_callback(bool freeOnly, void *arg)
@@ -287,11 +404,20 @@ rail_client_Activate_callback(bool freeOnly, void *arg)
 	struct rdp_backend *b = peer_ctx->rdpBackend;
 	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
 	struct weston_surface *surface = NULL;
+	struct weston_surface *focus;
 
 	rdp_debug_verbose(b, "Client: ClientActivate: WindowId:0x%x, enabled:%d\n",
 			  activate->windowId, activate->enabled);
 
 	assert_compositor_thread(b);
+
+	/* Before request_window_activate(), which can sync the Z order. */
+	if (!freeOnly) {
+		if (activate->enabled)
+			peer_ctx->active_window_id = activate->windowId;
+		else if (activate->windowId == peer_ctx->active_window_id)
+			peer_ctx->active_window_id = 0;
+	}
 
 	if (!freeOnly &&
 	    api && api->request_window_activate &&
@@ -299,13 +425,24 @@ rail_client_Activate_callback(bool freeOnly, void *arg)
 		if (activate->windowId && activate->enabled) {
 			surface = rdp_id_manager_lookup(&peer_ctx->windowId,
 							activate->windowId);
-			if (!surface)
+			if (surface)
+				surface = rdp_rail_get_root_surface(surface);
+			else
 				rdp_debug_error(b, "Client: ClientActivate: WindowId:0x%x is not found.\n",
 						activate->windowId);
 		}
-		api->request_window_activate(b->rdprail_shell_context,
-					     peer_ctx->item.seat,
-					     surface);
+		/* Already focused. Activating the root would take the focus
+		   from a popup and close it. */
+		focus = rdp_rail_get_keyboard_focus(peer_ctx);
+		if (surface && focus &&
+		    rdp_rail_get_root_surface(focus) == surface) {
+			rdp_debug_verbose(b, "Client: ClientActivate: WindowId:0x%x has keyboard focus in its tree\n",
+					  activate->windowId);
+		} else {
+			api->request_window_activate(b->rdprail_shell_context,
+						     peer_ctx->item.seat,
+						     surface);
+		}
 	}
 
 	free(data);
@@ -329,6 +466,7 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
 	struct rdp_backend *b = peer_ctx->rdpBackend;
 	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
 	struct weston_surface *surface;
+	struct weston_surface *snapped_surface;
 	struct weston_surface_rail_state *rail_state;
 	pixman_rectangle32_t snap_rect;
 	struct weston_geometry geometry;
@@ -344,8 +482,9 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
 
 	surface = NULL;
 	if (!freeOnly)
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
-						snap->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx,
+							snap->windowId,
+							&snapped_surface);
 	if (surface) {
 		rail_state = surface->backend_state;
 		if (api && api->request_window_snap) {
@@ -373,6 +512,7 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
 						 snap_rect.height);
 			rail_state->forceUpdateWindowState = true;
 			rdp_rail_schedule_update_window(NULL, surface);
+			rdp_rail_force_update_order_window(surface, snapped_surface);
 		}
 	}
 
@@ -387,6 +527,39 @@ rail_client_SnapArrange(RailServerContext *context, const RAIL_SNAP_ARRANGE *arg
 	return CHANNEL_RC_OK;
 }
 
+/* Client area for rail_state's window from a WindowMove of
+   moved_rail_state's window. When that is a sub-surface's window,
+   its main surface moves by as much. */
+static void
+rdp_rail_get_window_move_rect(const RAIL_WINDOW_MOVE_ORDER *windowMove,
+			      struct weston_surface_rail_state *moved_rail_state,
+			      struct weston_surface_rail_state *rail_state,
+			      pixman_rectangle32_t *rect)
+{
+	rect->x = windowMove->left;
+	rect->y = windowMove->top;
+	rect->width = windowMove->right - windowMove->left;
+	rect->height = windowMove->bottom - windowMove->top;
+	if (!moved_rail_state->isWindowSnapped) {
+		/* WindowMove PDU include window resize margin */
+		/* [MS-RDPERP] - v20200304 - 3.2.5.1.6 Processing Window Information Orders
+		    However, the Client Window Move PDU (section 2.2.2.7.4) and Client Window Snap PDU
+		    (section 2.2.2.7.5) do include resize margins in the window boundaries. */
+		rect->x += moved_rail_state->window_margin_left;
+		rect->y += moved_rail_state->window_margin_top;
+		rect->width -= moved_rail_state->window_margin_left +
+			       moved_rail_state->window_margin_right;
+		rect->height -= moved_rail_state->window_margin_top +
+				moved_rail_state->window_margin_bottom;
+	}
+	if (rail_state != moved_rail_state) {
+		rect->x += rail_state->clientPos.x - moved_rail_state->clientPos.x;
+		rect->y += rail_state->clientPos.y - moved_rail_state->clientPos.y;
+		rect->width = rail_state->clientPos.width;
+		rect->height = rail_state->clientPos.height;
+	}
+}
+
 static void
 rail_client_WindowMove_callback(bool freeOnly, void *arg)
 {
@@ -396,7 +569,9 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 	RdpPeerContext *peer_ctx = (RdpPeerContext *)client->context;
 	struct rdp_backend *b = peer_ctx->rdpBackend;
 	struct weston_surface *surface;
+	struct weston_surface *moved_surface;
 	struct weston_surface_rail_state *rail_state;
+	struct weston_surface_rail_state *moved_rail_state;
 	pixman_rectangle32_t windowMoveRect;
 	struct weston_geometry geometry;
 	const struct weston_rdprail_shell_api *api = b->rdprail_shell_api;
@@ -412,27 +587,17 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 
 	surface = NULL;
 	if (!freeOnly)
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
-						windowMove->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx,
+							windowMove->windowId,
+							&moved_surface);
 	if (surface) {
 		rail_state = surface->backend_state;
+		moved_rail_state = moved_surface->backend_state;
 		if (api && api->request_window_move) {
-			windowMoveRect.x = windowMove->left;
-			windowMoveRect.y = windowMove->top;
-			windowMoveRect.width = windowMove->right - windowMove->left;
-			windowMoveRect.height = windowMove->bottom - windowMove->top;
-			if (!rail_state->isWindowSnapped) {
-				/* WindowMove PDU include window resize margin */
-				/* [MS-RDPERP] - v20200304 - 3.2.5.1.6 Processing Window Information Orders
-				    However, the Client Window Move PDU (section 2.2.2.7.4) and Client Window Snap PDU
-				    (section 2.2.2.7.5) do include resize margins in the window boundaries. */
-				windowMoveRect.x += rail_state->window_margin_left;
-				windowMoveRect.y += rail_state->window_margin_top;
-				windowMoveRect.width -= rail_state->window_margin_left +
-							rail_state->window_margin_right;
-				windowMoveRect.height -= rail_state->window_margin_top +
-							 rail_state->window_margin_bottom;
-			}
+			rdp_rail_get_window_move_rect(windowMove,
+						      moved_rail_state,
+						      rail_state,
+						      &windowMoveRect);
 			to_weston_coordinate(peer_ctx,
 					     &windowMoveRect.x,
 					     &windowMoveRect.y,
@@ -455,6 +620,7 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
 						 windowMoveRect.height);
 			rail_state->forceUpdateWindowState = true;
 			rdp_rail_schedule_update_window(NULL, surface);
+			rdp_rail_force_update_order_window(surface, moved_surface);
 		}
 	}
 
@@ -484,8 +650,9 @@ rail_client_Syscommand_callback(bool freeOnly, void *arg)
 
 	surface = NULL;
 	if (!freeOnly)
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
-						syscommand->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx,
+							syscommand->windowId,
+							NULL);
 	if (!surface) {
 		rdp_debug_error(b,
 				"Client: ClientSyscommand: WindowId:0x%x is not found.\n",
@@ -743,7 +910,7 @@ rail_client_ClientGetAppidReq_callback(bool freeOnly, void *arg)
 	if (!freeOnly &&
 	    api && api->get_window_app_id) {
 
-		surface = rdp_id_manager_lookup(&peer_ctx->windowId, getAppidReq->windowId);
+		surface = rdp_rail_lookup_order_surface(peer_ctx, getAppidReq->windowId, NULL);
 		if (!surface) {
 			rdp_debug_error(b, "Client: ClientGetAppidReq: WindowId:0x%x is not found.\n",
 					getAppidReq->windowId);
@@ -1571,10 +1738,7 @@ rdp_rail_create_window(struct wl_listener *listener, void *data)
 	wl_signal_add(&surface->destroy_signal, &rail_state->destroy_listener);
 
 	if (surface->role_name != NULL) {
-		if (strcmp(surface->role_name, "wl_subsurface") == 0) {
-			rail_state->parent_surface = weston_surface_get_main_surface(surface);
-			assert(surface != rail_state->parent_surface);
-		} else if (strcmp(surface->role_name, "wl_pointer-cursor") == 0) {
+		if (strcmp(surface->role_name, "wl_pointer-cursor") == 0) {
 			rail_state->isCursor = true;
 		}
 	}
@@ -1661,15 +1825,7 @@ rdp_rail_create_window(struct wl_listener *listener, void *data)
 	window_state_order.extendedStyle = WS_EX_LAYERED;
 
 	window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
-	if (rail_state->parent_surface &&
-	    rail_state->parent_surface->backend_state) {
-		struct weston_surface_rail_state *parent_rail_state =
-			rail_state->parent_surface->backend_state;
-
-		window_state_order.ownerWindowId = parent_rail_state->window_id;
-	} else {
-		window_state_order.ownerWindowId = RDP_RAIL_DESKTOP_WINDOW_ID;
-	}
+	window_state_order.ownerWindowId = rdp_rail_get_owner_window_id(surface);
 
 	/* window is created with hidden and no taskbar icon always, and
 	   it become visbile when window has some contents to show. */
@@ -1734,7 +1890,7 @@ rdp_rail_create_window(struct wl_listener *listener, void *data)
 				     &window_state_order);
 	update->EndPaint(update->context);
 
-	rail_state->parent_window_id = window_state_order.ownerWindowId;
+	rail_state->owner_window_id = window_state_order.ownerWindowId;
 	rail_state->pos = pos;
 	rail_state->clientPos = clientPos;
 	rail_state->window_margin_left = window_margin_left;
@@ -1902,6 +2058,8 @@ rdp_rail_destroy_window(struct wl_listener *listener, void *data)
 
 	rdp_id_manager_free_id(&peer_ctx->windowId, window_id);
 	rail_state->window_id = 0;
+	if (peer_ctx->active_window_id == window_id)
+		peer_ctx->active_window_id = 0;
 
 	/* as window destroyed, mark z order dirty and if this is active window, clear it */
 	/* TODO: ideally this better be triggered from shell, but shell isn't notified
@@ -2005,6 +2163,8 @@ rdp_rail_update_window(struct weston_surface *surface,
 	RECTANGLE_16 window_vis;
 	uint32_t window_margin_top = 0, window_margin_left = 0;
 	uint32_t window_margin_right = 0, window_margin_bottom = 0;
+	uint32_t owner_window_id;
+	bool owner_changed;
 	int numViews;
 	struct weston_view *view;
 	uint32_t window_id;
@@ -2026,12 +2186,6 @@ rdp_rail_update_window(struct weston_surface *surface,
 		return 0;
 
 	if (surface->role_name != NULL) {
-		if (!rail_state->parent_surface) {
-			if (strcmp(surface->role_name, "wl_subsurface") == 0) {
-				rail_state->parent_surface = weston_surface_get_main_surface(surface);
-				assert(surface != rail_state->parent_surface);
-			}
-		}
 		if (!rail_state->isCursor) {
 			if (strcmp(surface->role_name, "wl_pointer-cursor") == 0) {
 				rdp_debug_error(b, "!!!cursor role is added after creation - WindowId:0x%x\n", window_id);
@@ -2196,6 +2350,10 @@ rdp_rail_update_window(struct weston_surface *surface,
 		rail_state->output_scale = surface->output->current_scale;
 	}
 
+	/* The owner can change without any other change. */
+	owner_window_id = rdp_rail_get_owner_window_id(surface);
+	owner_changed = rail_state->owner_window_id != owner_window_id;
+
 	/* Adjust the Windows size and position on the screen */
 	if (rail_state->clientPos.x != newClientPos.x ||
 	    rail_state->clientPos.y != newClientPos.y ||
@@ -2203,26 +2361,22 @@ rdp_rail_update_window(struct weston_surface *surface,
 	    rail_state->clientPos.height != newClientPos.height ||
 	    rail_state->showState != rail_state->showState_requested ||
 	    rail_state->get_label != surface->get_label ||
+	    owner_changed ||
 	    rail_state->forceUpdateWindowState) {
   		window_order_info.windowId = window_id;
 		window_order_info.fieldFlags =
 			WINDOW_ORDER_TYPE_WINDOW;
 
-		if (rail_state->parent_surface &&
-		    rail_state->parent_surface->backend_state) {
-			struct weston_surface_rail_state *parent_rail_state =
-				rail_state->parent_surface->backend_state;
-			if (rail_state->parent_window_id != parent_rail_state->window_id) {
-				window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
+		if (owner_changed) {
+			window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
 
-				window_state_order.ownerWindowId = parent_rail_state->window_id;
+			window_state_order.ownerWindowId = owner_window_id;
 
-				rail_state->parent_window_id = parent_rail_state->window_id;
+			rail_state->owner_window_id = owner_window_id;
 
-				rdp_debug_verbose(b, "WindowUpdate(0x%x - parent window id:%x)\n",
-						  window_id,
-						  rail_state->parent_window_id);
-			}
+			rdp_debug_verbose(b, "WindowUpdate(0x%x - owner window id:%x)\n",
+					  window_id,
+					  rail_state->owner_window_id);
 		}
 
 		if (rail_state->showState != rail_state->showState_requested) {
@@ -2272,10 +2426,11 @@ rdp_rail_update_window(struct weston_surface *surface,
 		}
 
 		if (rail_state->forceUpdateWindowState ||
-		    rail_state->get_label != surface->get_label) {
+		    rail_state->get_label != surface->get_label ||
+		    owner_changed) {
 			window_order_info.fieldFlags |=
 				WINDOW_ORDER_FIELD_TASKBAR_BUTTON;
-			if (rail_state->parent_surface ||
+			if (owner_window_id != RDP_RAIL_DESKTOP_WINDOW_ID ||
 			    (surface->get_label == NULL))
 				window_state_order.TaskbarButton = 1;
 			else
@@ -3079,6 +3234,53 @@ rdp_insert_window_zorder_array(struct weston_view *view,
 	return iCurrent;
 }
 
+/* Window to report as active. msrdc activates the reported window. If
+   that is not the one Windows has active, the next click makes Windows
+   activate its window again, msrdc swallows the press and the click is
+   lost. So keep reporting the window Windows has active while it is in
+   the keyboard focus's tree. */
+static uint32_t
+rdp_rail_get_active_window_id(RdpPeerContext *peer_ctx,
+			      const uint32_t *windowIdArray,
+			      uint32_t numWindowIds)
+{
+	struct weston_surface *focus;
+	struct weston_surface *root;
+	struct weston_surface *surface;
+	struct weston_surface_rail_state *rail_state = NULL;
+	bool focus_found = false;
+	bool active_found = false;
+	uint32_t first = 0;
+	uint32_t i;
+
+	focus = rdp_rail_get_keyboard_focus(peer_ctx);
+	if (focus)
+		rail_state = focus->backend_state;
+	if (!rail_state)
+		return windowIdArray[0];
+
+	root = rdp_rail_get_root_surface(focus);
+
+	/* windows of the focus's tree, topmost first */
+	for (i = 0; i < numWindowIds; i++) {
+		surface = rdp_id_manager_lookup(&peer_ctx->windowId,
+						windowIdArray[i]);
+		if (!surface || rdp_rail_get_root_surface(surface) != root)
+			continue;
+		if (!first)
+			first = windowIdArray[i];
+		if (windowIdArray[i] == rail_state->window_id)
+			focus_found = true;
+		if (windowIdArray[i] == peer_ctx->active_window_id)
+			active_found = true;
+	}
+
+	if (!focus_found)
+		return windowIdArray[0];
+
+	return active_found ? peer_ctx->active_window_id : first;
+}
+
 static void
 rdp_rail_sync_window_zorder(struct weston_compositor *compositor)
 {
@@ -3129,13 +3331,18 @@ rdp_rail_sync_window_zorder(struct weston_compositor *compositor)
 	}
 	assert(iCurrent <= numWindowId);
 	if (iCurrent > 0) {
-		rdp_debug_verbose(b, "    send Window Z order: numWindowIds:%d\n",
-				  iCurrent);
+		monitored_desktop_order.activeWindowId =
+			rdp_rail_get_active_window_id(peer_ctx, windowIdArray,
+						      iCurrent);
+		peer_ctx->active_window_id =
+			monitored_desktop_order.activeWindowId;
+		rdp_debug_verbose(b, "    send Window Z order: numWindowIds:%d active:%x\n",
+				  iCurrent,
+				  monitored_desktop_order.activeWindowId);
 
 		window_order_info.fieldFlags = WINDOW_ORDER_TYPE_DESKTOP |
 					       WINDOW_ORDER_FIELD_DESKTOP_ZORDER |
 					       WINDOW_ORDER_FIELD_DESKTOP_ACTIVE_WND;
-		monitored_desktop_order.activeWindowId = windowIdArray[0];
 		monitored_desktop_order.numWindowIds = iCurrent;
 		monitored_desktop_order.windowIds = windowIdArray;
 
@@ -4350,8 +4557,8 @@ rdp_rail_dump_window_iter(void *element, void *data)
 			fprintf(fp, "        [%d]: (%d, %d) - (%d, %d)\n",
 				n, rects[n].x1, rects[n].y1, rects[n].x2, rects[n].y2);
 	}
-	fprintf(fp, "    parent_surface:%p, isCursor:%d, isWindowCreated:%d\n",
-		rail_state->parent_surface, rail_state->isCursor, rail_state->isWindowCreated);
+	fprintf(fp, "    owner_window_id:0x%x, isCursor:%d, isWindowCreated:%d\n",
+		rail_state->owner_window_id, rail_state->isCursor, rail_state->isWindowCreated);
 	fprintf(fp, "    showState:%s, showState_requested:%s\n",
 		rdp_showstate_to_string(rail_state->showState),
 		rdp_showstate_to_string(rail_state->showState_requested));

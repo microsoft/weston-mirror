@@ -262,6 +262,9 @@ struct rdp_peer_context {
 	struct wl_listener wake_listener;
 
 	bool is_window_zorder_dirty;
+	/* Window Windows has active: the one it last activated or the one
+	   weston last reported, which msrdc then activates. 0 if none. */
+	uint32_t active_window_id;
 
 	// Multiple monitor support (monitor topology)
 	int32_t desktop_top, desktop_left, desktop_width, desktop_height;
