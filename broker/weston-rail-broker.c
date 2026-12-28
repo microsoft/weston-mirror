@@ -58,6 +58,7 @@
 #include <unistd.h>
 
 #include <security/pam_appl.h>
+#include "rail-access.h"
 
 #include <freerdp/freerdp.h>
 #include <freerdp/peer.h>
@@ -196,6 +197,15 @@ valid_username(const char *u)
 			return false;
 	}
 	return true;
+}
+
+/* Admin protocol uses an actual NSS login (short, UPN or NETBIOS name).
+ * No domain is silently dropped. Delimiters, whitespace and paths are refused. */
+static bool
+valid_admin_username(const char *user)
+{
+	return user && *user && *user != '-' && strlen(user) < 64 &&
+		strspn(user, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@\\") == strlen(user);
 }
 
 /* ------------------------------------------------------------------ */
@@ -392,57 +402,29 @@ copy_file_for_user(const char *src, const char *dst, uid_t uid, gid_t gid)
  * sessions use (/etc/weston-rail/apps.conf, [app] name/command).
  */
 static bool
-lookup_app(const char *name, char *command, size_t size)
+web_access(const char *user, const char *name, char *command, size_t size)
 {
-	const char *conf = getenv("WESTON_RAIL_APPS_CONF");
-	char line[4096], cur_name[128] = "", cur_cmd[2048] = "";
-	bool in_app = false, found = false;
-	FILE *f;
+	struct ra_policy policy;
+	struct ra_identity identity;
+	const struct ra_app *app = NULL;
+	bool ok;
 
-	if (!conf || !*conf)
-		conf = "/etc/weston-rail/apps.conf";
-	f = fopen(conf, "re");
-	if (!f)
+	if (!ra_load(ra_config(), &policy))
 		return false;
-	while (!found && fgets(line, sizeof line, f)) {
-		char *l = line, *eq, *end;
-
-		while (*l == ' ' || *l == '\t')
-			l++;
-		end = l + strlen(l);
-		while (end > l && strchr(" \t\r\n", end[-1]))
-			*--end = '\0';
-		if (!*l || *l == '#' || *l == ';')
-			continue;
-		if (*l == '[') {
-			if (in_app && !strcasecmp(cur_name, name) && cur_cmd[0]) {
-				found = true;
-				break;
-			}
-			in_app = !strcmp(l, "[app]");
-			cur_name[0] = cur_cmd[0] = '\0';
-			continue;
-		}
-		eq = strchr(l, '=');
-		if (!eq || !in_app)
-			continue;
-		*eq++ = '\0';
-		end = l + strlen(l);
-		while (end > l && (end[-1] == ' ' || end[-1] == '\t'))
-			*--end = '\0';
-		while (*eq == ' ' || *eq == '\t')
-			eq++;
-		if (!strcmp(l, "name"))
-			snprintf(cur_name, sizeof cur_name, "%s", eq);
-		else if (!strcmp(l, "command"))
-			snprintf(cur_cmd, sizeof cur_cmd, "%s", eq);
+	if (!ra_identity(user, 0, &identity)) {
+		ra_free(&policy);
+		return false;
 	}
-	if (!found && in_app && !strcasecmp(cur_name, name) && cur_cmd[0])
-		found = true;
-	fclose(f);
-	if (found)
-		snprintf(command, size, "%s", cur_cmd);
-	return found;
+	ok = ra_web(&policy, &identity);
+	if (ok && name) {
+		app = ra_find_app(&policy, name);
+		ok = ra_allowed(&policy, app, &identity);
+		if (ok && command)
+			ok = ra_copy(command, size, app->command);
+	}
+	free(identity.gids);
+	ra_free(&policy);
+	return ok;
 }
 
 /* split a command line like the shell would, without a shell */
@@ -663,9 +645,13 @@ session_keeper(const struct passwd *pw, const char *ctl, enum session_kind kind,
 			_exit(1);
 		}
 
+		const char *apps_conf = strdup(ra_config());
+		if (!apps_conf) _exit(1);
 		clearenv();
 		for (i = 0; penv && penv[i]; i++)
 			putenv(penv[i]);
+		setenv("WESTON_RAIL_APPS_CONF", apps_conf, 1);
+		unsetenv("WESTON_RAIL_ALLOW_ANY_PROGRAM");
 		setenv("HOME", pw->pw_dir, 1);
 		setenv("USER", pw->pw_name, 1);
 		setenv("LOGNAME", pw->pw_name, 1);
@@ -1507,7 +1493,7 @@ admin_logoff(int fd, char *user)
 		*app = '\0';
 		app += 5;
 	}
-	if (!valid_username(user)) {
+	if (!valid_admin_username(user)) {
 		admin_reply(fd, "ERR invalid user name\n");
 		return;
 	}
@@ -1582,7 +1568,8 @@ oneshot_thread(void *data)
 			return NULL;
 		}
 	}
-	if (session_get_kind(o->user, o->kind, o->app, o->app_command, o->shell, ctl) &&
+	if ((o->kind != SESSION_WEB || web_access(o->user, o->app, o->app_command, sizeof o->app_command)) &&
+	    session_get_kind(o->user, o->kind, o->app, o->app_command, o->shell, ctl) &&
 	    send_fd(ctl, conn))
 		logmsg("direct connection of %s handed to the session", o->user);
 	else
@@ -1612,7 +1599,7 @@ admin_connect(int fd, char *args)
 	tok = strchr(args, ' ');
 	if (tok)
 		*tok++ = '\0';
-	if (!valid_username(user)) {
+	if (!valid_admin_username(user)) {
 		admin_reply(fd, "ERR invalid user name\n");
 		return;
 	}
@@ -1622,8 +1609,8 @@ admin_connect(int fd, char *args)
 			allow_uid = (uid_t)strtoul(tok + 4, NULL, 10);
 			restrict_uid = true;
 		} else if (!strncmp(tok, "app=", 4)) {
-			if (!lookup_app(tok + 4, command, sizeof command)) {
-				admin_reply(fd, "ERR '%s' is not published\n", tok + 4);
+			if (strlen(tok + 4) >= sizeof app || !web_access(user, tok + 4, command, sizeof command)) {
+				admin_reply(fd, "ERR application not permitted\n");
 				return;
 			}
 			snprintf(app, sizeof app, "%s", tok + 4);
@@ -1701,8 +1688,8 @@ admin_thread(void *data)
 		struct ucred cred;
 		socklen_t cl = sizeof cred;
 		struct timeval tv = { .tv_sec = 5 };
-		char line[256];
-		ssize_t n;
+		char line[4096];
+		ssize_t n = 0, got;
 		int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
 
 		if (fd < 0)
@@ -1712,8 +1699,18 @@ admin_thread(void *data)
 			continue;
 		}
 		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-		n = read(fd, line, sizeof line - 1);
-		if (n > 0) {
+		/* Read complete lines, not just the first socket fragment. */
+		while (n < (ssize_t)sizeof line - 1) {
+			got = read(fd, line + n, sizeof line - 1 - n);
+			if (got <= 0) break;
+			n += got;
+			line[n] = 0;
+			char *nl = strchr(line, '\n');
+			if (nl && (strncmp(line, "AUTH ", 5) && strncmp(line, "AUTHWEB ", 8)))
+				break;
+			if (nl && strchr(nl + 1, '\n')) break;
+		}
+		if (n > 0 && strchr(line, '\n')) {
 			char *password;
 
 			line[n] = '\0';
@@ -1723,19 +1720,54 @@ admin_thread(void *data)
 			if (password)
 				*password++ = '\0';
 			line[strcspn(line, "\r\n")] = '\0';
-			if (!strncmp(line, "AUTH ", 5)) {
+			if (!strncmp(line, "AUTH ", 5) || !strncmp(line, "AUTHWEB ", 8)) {
+				bool web = !strncmp(line, "AUTHWEB ", 8);
 				char rhost[64] = "";
-				const char *user = line + 5;
+				const char *user = line + (web ? 8 : 5);
 
+				bool complete = password && strchr(password, '\n');
 				if (password)
 					password[strcspn(password, "\r\n")] = '\0';
-				if (valid_username(user) && password && *password &&
+				if (valid_admin_username(user) && complete && *password &&
+				    (!web || web_access(user, NULL, NULL, 0)) &&
 				    pam_check(user, password, rhost[0] ? rhost : NULL))
 					admin_reply(fd, "OK\n");
 				else
 					admin_reply(fd, "ERR login refused\n");
 				if (password)
 					memset(password, 0, strlen(password));
+			}
+			else if (!strcmp(line, "POLICY"))
+				admin_reply(fd, "OK 1\n");
+			else if (!strncmp(line, "WEBAPPS ", 8)) {
+				const char *user = line + 8;
+				struct ra_policy policy;
+				struct ra_identity identity;
+				if (!valid_admin_username(user) || !ra_load(ra_config(), &policy)) {
+					admin_reply(fd, "ERR access refused\n");
+				} else {
+					if (ra_identity(user, 0, &identity)) {
+						if (ra_web(&policy, &identity)) {
+							admin_reply(fd, "OK\n");
+							for (size_t i = 0; i < policy.napps; i++)
+								if (ra_allowed(&policy, &policy.apps[i], &identity))
+									admin_reply(fd, "%s\n", policy.apps[i].name);
+						} else admin_reply(fd, "ERR access refused\n");
+						free(identity.gids);
+					} else admin_reply(fd, "ERR access refused\n");
+					ra_free(&policy);
+				}
+			}
+			else if (!strncmp(line, "WEBACCESS ", 10) ||
+				 !strncmp(line, "WEBAPP ", 7)) {
+				bool app_check = !strncmp(line, "WEBAPP ", 7);
+				char *user = line + (app_check ? 7 : 10);
+				char *name = app_check ? strchr(user, ' ') : NULL;
+				if (name) *name++ = 0;
+				if (valid_admin_username(user) && (!app_check || (name && ra_name(name))) &&
+				    web_access(user, name, NULL, 0))
+					admin_reply(fd, "OK\n");
+				else admin_reply(fd, "ERR access refused\n");
 			}
 			else if (!strcmp(line, "LIST"))
 				admin_list(fd);

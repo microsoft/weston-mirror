@@ -18,8 +18,8 @@
  *   https://SERVER/RDWeb/Feed/icon/<name>.png   icon (PNG)
  *   https://SERVER/RDWeb/Feed/icon/<name>.ico   icon (ICO)
  *
- * The feed itself needs no login: it only lists what is published. Users
- * authenticate when connecting (NLA at weston-rail-broker).
+ * HTTPS Basic authentication is checked by the broker (PAM). The feed
+ * and every resource are filtered by the same ACL as native RAIL.
  */
 
 #include "config.h"
@@ -41,6 +41,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include "rail-access.h"
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -595,13 +597,14 @@ respond(struct conn *ssl, bool head, int code, const char *type, const void *bod
 	char hdr[1024];
 	int n;
 	const char *text = code == 200 ? "OK" : code == 404 ? "Not Found" :
-			   code == 405 ? "Method Not Allowed" : "Bad Request";
+			   code == 405 ? "Method Not Allowed" : code == 401 ? "Unauthorized" :
+			   code == 503 ? "Service Unavailable" : "Bad Request";
 
 	n = snprintf(hdr, sizeof hdr,
 		     "HTTP/1.1 %d %s\r\n"
 		     "Content-Type: %s\r\n"
 		     "Content-Length: %zu\r\n"
-		     "Cache-Control: no-cache\r\n"
+		     "Cache-Control: private, no-store\r\n"
 		     "%s"
 		     "Connection: close\r\n\r\n",
 		     code, text, type, len, extra_headers ? extra_headers : "");
@@ -1011,12 +1014,64 @@ ends_with_ci(const char *s, const char *suffix)
 	return a >= b && !strcasecmp(s + a - b, suffix);
 }
 
+/* Basic credentials are accepted only on TLS or a loopback proxy.
+ * Authentication stays in the root-only broker, not a second PAM stack. */
+static bool
+feed_auth(const char *header, char user[64])
+{
+	unsigned char decoded[4096] = {0};
+	char request[4096], answer[16], *password;
+	struct sockaddr_un addr = {.sun_family = AF_UNIX,
+		.sun_path = "/run/weston-rail-broker.sock"};
+	struct timeval timeout = {.tv_sec = 10};
+	int fd = -1, n, len;
+	bool ok = false;
+
+	if (!header || strncasecmp(header, "Basic ", 6)) return false;
+	header += 6;
+	size_t size = strlen(header);
+	if (!size || size > 4096 || size % 4) return false;
+	n = EVP_DecodeBlock(decoded, (const unsigned char *)header, (int)size);
+	if (n < 0) goto done;
+	if (header[size-1] == '=') n--;
+	if (header[size-2] == '=') n--;
+	if (n <= 0 || memchr(decoded, 0, n) || memchr(decoded, '\r', n) ||
+	    memchr(decoded, '\n', n)) goto done;
+	decoded[n] = 0;
+	password = strchr((char *)decoded, ':');
+	if (!password) goto done;
+	*password++ = 0;
+	if (!*decoded || !*password ||
+	    !ra_copy(user, 64, (const char *)decoded)) goto done;
+	len = snprintf(request, sizeof request, "AUTH %s\n%s\n", user, password);
+	if (len < 0 || len >= (int)sizeof request) goto done;
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) goto done;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) goto done;
+	for (int sent = 0; sent < len;) {
+		n = send(fd, request + sent, len - sent, MSG_NOSIGNAL);
+		if (n <= 0) goto done;
+		sent += n;
+	}
+	shutdown(fd, SHUT_WR);
+	n = recv(fd, answer, sizeof answer, MSG_WAITALL);
+	ok = n == 3 && !memcmp(answer, "OK\n", 3);
+done:
+	if (fd >= 0) close(fd);
+	OPENSSL_cleanse(decoded, sizeof decoded);
+	OPENSSL_cleanse(request, sizeof request);
+	return ok;
+}
+
 static void
 handle(struct conn *ssl, const char *rhost)
 {
 	char req[8192], method[16], path[2048], host[256] = "";
 	int n, total = 0;
-	char *line, *save = NULL, *q;
+	char *line, *save = NULL, *q, *authorization = NULL;
+	char user[64];
 	struct workspace ws;
 	bool head;
 
@@ -1039,7 +1094,10 @@ handle(struct conn *ssl, const char *rhost)
 
 		for (line = strtok_r(req, "\r\n", &save); line;
 		     line = strtok_r(NULL, "\r\n", &save)) {
-			if (!strncasecmp(line, "Host:", 5))
+			if (!strncasecmp(line, "Authorization:", 14)) {
+				if (authorization) { respond(ssl, false, 400, "text/plain", NULL, 0, NULL); return; }
+				authorization = trim(line + 14);
+			} else if (!strncasecmp(line, "Host:", 5))
 				snprintf(host, sizeof host, "%s", trim(line + 5));
 			else if (!strncasecmp(line, "X-Forwarded-Host:", 17))
 				snprintf(fwd_host, sizeof fwd_host, "%s", trim(line + 17));
@@ -1065,10 +1123,40 @@ handle(struct conn *ssl, const char *rhost)
 	if (cfg.verbose)
 		logmsg("%s %s %s", rhost, method, path);
 
+	if (!feed_auth(authorization, user)) {
+		respond(ssl, head, 401, "text/plain", NULL, 0,
+			"WWW-Authenticate: Basic realm=\"RemoteApp\"\r\n");
+		return;
+	}
+	struct ra_policy policy;
+	struct ra_identity identity;
+	if (!ra_load(cfg.apps_conf, &policy)) {
+		respond(ssl, head, 503, "text/plain", NULL, 0, NULL);
+		return;
+	}
+	if (!ra_identity(user, 0, &identity)) {
+		ra_free(&policy);
+		respond(ssl, head, 401, "text/plain", NULL, 0,
+			"WWW-Authenticate: Basic realm=\"RemoteApp\"\r\n");
+		return;
+	}
 	if (!load_workspace(&ws)) {
+		ra_free(&policy);
+		free(identity.gids);
 		respond(ssl, head, 404, "text/plain", "no apps.conf\n", 13, NULL);
 		return;
 	}
+
+	/* Filter before generating XML, individual RDP files or icons. */
+	int permitted = 0;
+	for (int i = 0; i < ws.n_apps; i++) {
+		const struct ra_app *a = ra_find_app(&policy, ws.apps[i].name);
+		if (ra_allowed(&policy, a, &identity) && !strcmp(a->command, ws.apps[i].command))
+			ws.apps[permitted++] = ws.apps[i];
+	}
+	ws.n_apps = permitted;
+	free(identity.gids);
+	ra_free(&policy);
 
 	/* feed: .../webfeed.aspx, .../webfeed, /RDWeb/Feed(/) */
 	if (ends_with_ci(path, "/webfeed.aspx") || ends_with_ci(path, "/webfeed") ||
@@ -1181,6 +1269,11 @@ main(int argc, char *argv[])
 				"       --sign-cert=fullchain.pem --sign-key=key.pem\n");
 			return opt == 'h' ? 0 : 2;
 		}
+	}
+	if (cfg.plain_http && (!cfg.listen_addr ||
+	    (strcmp(cfg.listen_addr, "127.0.0.1") && strcmp(cfg.listen_addr, "::1")))) {
+		fprintf(stderr, "--http requires --listen=127.0.0.1 or ::1 (TLS proxy)\n");
+		return 1;
 	}
 	signal(SIGPIPE, SIG_IGN);
 	setvbuf(stderr, NULL, _IOLBF, 0);

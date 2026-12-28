@@ -46,6 +46,7 @@
 
 #include "libweston-internal.h"
 #include "shared/xalloc.h"
+#include "../../broker/rail-access.h"
 
 #define RAIL_WINDOW_FULLSCREEN_STYLE (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_GROUP | WS_TABSTOP)
 #define RAIL_WINDOW_NORMAL_STYLE (RAIL_WINDOW_FULLSCREEN_STYLE | WS_THICKFRAME | WS_CAPTION)
@@ -125,6 +126,15 @@ applist_client_Caps_callback(bool freeOnly, void *arg)
 		goto free;
 
 	if (!api || !api->start_app_list_update)
+		goto free;
+	/* The optional channel advertises raw desktop entry commands, not
+	 * RemoteApp aliases. Do not send that inventory under policy. */
+	struct ra_policy policy;
+	if (!ra_load(ra_config(), &policy))
+		goto free;
+	bool restricted = policy.app_policy;
+	ra_free(&policy);
+	if (restricted)
 		goto free;
 
 	strncpy(client_language_id, caps->clientLanguageId, RDPAPPLIST_LANG_SIZE);
@@ -267,85 +277,9 @@ rail_ClientExec_destroy(struct wl_listener *listener, void *data)
  * with client-arguments=true, otherwise ignored. Everything else is
  * rejected with RAIL_EXEC_E_NOT_IN_ALLOWLIST.
  *
- * WESTON_RAIL_ALLOW_ANY_PROGRAM=1 disables the check (testing only: the
- * client can then start any program, e.g. a shell).
+ * WESTON_RAIL_ALLOW_ANY_PROGRAM is a standalone legacy test override,
+ * ignored when access rules exist and disabled in broker-managed sessions.
  */
-#define RDP_RAIL_APPS_CONF "/etc/weston-rail/apps.conf"
-
-struct rail_app {
-	char name[128];
-	char command[2048];
-	bool client_arguments;
-};
-
-static char *
-rail_trim(char *str)
-{
-	char *end;
-
-	while (*str == ' ' || *str == '\t')
-		str++;
-	end = str + strlen(str);
-	while (end > str && (end[-1] == ' ' || end[-1] == '\t' ||
-			     end[-1] == '\r' || end[-1] == '\n'))
-		*--end = '\0';
-	return str;
-}
-
-static bool
-rail_parse_bool(const char *v)
-{
-	return !strcasecmp(v, "true") || !strcasecmp(v, "yes") ||
-	       !strcasecmp(v, "1") || !strcasecmp(v, "on");
-}
-
-/* returns the number of entries, -1 if the file cannot be read */
-static int
-rail_load_apps(const char *path, struct rail_app **apps_out)
-{
-	FILE *f = fopen(path, "re");
-	struct rail_app *apps = NULL, *cur = NULL;
-	char line[4096];
-	int n = 0, lineno = 0;
-
-	if (!f)
-		return -1;
-	while (fgets(line, sizeof line, f)) {
-		char *l = rail_trim(line), *eq, *key, *val;
-
-		lineno++;
-		if (!*l || *l == '#' || *l == ';')
-			continue;
-		if (!strcmp(l, "[app]")) {
-			apps = xrealloc(apps, (n + 1) * sizeof *apps);
-			cur = &apps[n++];
-			memset(cur, 0, sizeof *cur);
-			continue;
-		}
-		if (*l == '[') {	/* other sections are ignored */
-			cur = NULL;
-			continue;
-		}
-		eq = strchr(l, '=');
-		if (!eq || !cur) {
-			weston_log("RDP RAIL: %s:%d ignored\n", path, lineno);
-			continue;
-		}
-		*eq = '\0';
-		key = rail_trim(l);
-		val = rail_trim(eq + 1);
-		if (!strcmp(key, "name"))
-			snprintf(cur->name, sizeof cur->name, "%s", val);
-		else if (!strcmp(key, "command"))
-			snprintf(cur->command, sizeof cur->command, "%s", val);
-		else if (!strcmp(key, "client-arguments"))
-			cur->client_arguments = rail_parse_bool(val);
-	}
-	fclose(f);
-	*apps_out = apps;
-	return n;
-}
-
 /* first word of a command line (the executable), unquoted */
 static void
 rail_command_program(const char *command, char *out, size_t size)
@@ -369,18 +303,20 @@ static UINT
 rdp_rail_resolve_program(const char *program, const char *arguments,
 			 char **command_out)
 {
-	const char *conf = getenv("WESTON_RAIL_APPS_CONF");
+	const char *conf = ra_config();
 	const char *name = program;
-	struct rail_app *apps = NULL, *app = NULL;
+	struct ra_policy policy;
+	struct ra_identity identity;
+	const struct ra_app *app = NULL;
 	char exe[PATH_MAX];
-	int n, i;
 
-	if (!conf || !*conf)
-		conf = RDP_RAIL_APPS_CONF;
+	if (!ra_load(conf, &policy))
+		return RAIL_EXEC_E_NOT_IN_ALLOWLIST;
 
-	if (getenv("WESTON_RAIL_ALLOW_ANY_PROGRAM")) {
-		weston_log("RDP RAIL: WARNING: allowlist disabled "
-			   "(WESTON_RAIL_ALLOW_ANY_PROGRAM), starting '%s'\n", program);
+	/* The testing override is never effective with an access policy. */
+	if (!policy.app_policy && !policy.web_set &&
+	    getenv("WESTON_RAIL_ALLOW_ANY_PROGRAM")) {
+		ra_free(&policy);
 		if (arguments && *arguments) {
 			if (asprintf(command_out, "%s %s", program, arguments) < 0)
 				return RAIL_EXEC_E_FAIL;
@@ -389,48 +325,38 @@ rdp_rail_resolve_program(const char *program, const char *arguments,
 		}
 		return RAIL_EXEC_S_OK;
 	}
-
 	if (!strncmp(name, "||", 2))
 		name += 2;
-
-	n = rail_load_apps(conf, &apps);
-	if (n < 0) {
-		weston_log("RDP RAIL: '%s' rejected: no allowlist %s "
-			   "(see README-RAIL.md)\n", program, conf);
+	app = ra_find_app(&policy, name);
+	/* With ACLs only aliases are accepted; a raw path might refer to
+	 * multiple differently restricted publications. */
+	for (size_t i = 0; !policy.app_policy && !app && i < policy.napps; i++) {
+		rail_command_program(policy.apps[i].command, exe, sizeof exe);
+		if (exe[0] == '/' && !strcmp(exe, program))
+			app = &policy.apps[i];
+	}
+	if (!ra_identity(NULL, getuid(), &identity)) {
+		ra_free(&policy);
 		return RAIL_EXEC_E_NOT_IN_ALLOWLIST;
 	}
-	for (i = 0; i < n && !app; i++) {
-		if (!apps[i].name[0] || !apps[i].command[0])
-			continue;
-		if (!strcasecmp(apps[i].name, name))
-			app = &apps[i];
-	}
-	/* also accept the executable path of an entry (.rdp files that name
-	 * the program directly) */
-	for (i = 0; i < n && !app; i++) {
-		if (!apps[i].command[0])
-			continue;
-		rail_command_program(apps[i].command, exe, sizeof exe);
-		if (exe[0] == '/' && !strcmp(exe, program))
-			app = &apps[i];
-	}
-	if (!app) {
-		weston_log("RDP RAIL: '%s' rejected: not in the allowlist %s\n",
-			   program, conf);
-		free(apps);
+	bool allowed = ra_allowed(&policy, app, &identity);
+	free(identity.gids);
+	if (!allowed) {
+		weston_log("RDP RAIL: '%s' rejected by access policy\n", program);
+		ra_free(&policy);
 		return RAIL_EXEC_E_NOT_IN_ALLOWLIST;
 	}
 
 	rail_command_program(app->command, exe, sizeof exe);
 	if (access(exe, X_OK) != 0) {
 		weston_log("RDP RAIL: '%s': %s is not executable\n", app->name, exe);
-		free(apps);
+		ra_free(&policy);
 		return RAIL_EXEC_E_FILE_NOT_FOUND;
 	}
 
 	if (arguments && *arguments && app->client_arguments) {
 		if (asprintf(command_out, "%s %s", app->command, arguments) < 0) {
-			free(apps);
+			ra_free(&policy);
 			return RAIL_EXEC_E_FAIL;
 		}
 	} else {
@@ -440,7 +366,7 @@ rdp_rail_resolve_program(const char *program, const char *arguments,
 		*command_out = xstrdup(app->command);
 	}
 	weston_log("RDP RAIL: '%s' allowed, starting: %s\n", app->name, *command_out);
-	free(apps);
+	ra_free(&policy);
 	return RAIL_EXEC_S_OK;
 }
 
@@ -5008,6 +4934,18 @@ rdp_rail_notify_app_list(void *rdp_backend,
 
 	if (!b->rdp_peer->context->settings->HiDefRemoteApp)
 		return true;
+
+	/* Recheck on notifications in case policy changed during the session.
+	 * The separately authenticated workspace feed provides the app catalog. */
+	if (app_list_data->newAppId || app_list_data->associateWindowId) {
+		struct ra_policy policy;
+		if (!ra_load(ra_config(), &policy))
+			return true;
+		bool restricted = policy.app_policy;
+		ra_free(&policy);
+		if (restricted)
+			return true;
+	}
 
 	peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
 

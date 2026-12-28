@@ -20,6 +20,14 @@ executable(
 )
 
 executable(
+	'weston-rail-access',
+	'weston-rail-access.c',
+	include_directories: common_inc,
+	install: true,
+	install_dir: join_paths(dir_prefix, get_option('sbindir')),
+)
+
+executable(
 	'weston-rail-passwd',
 	'weston-rail-passwd.c',
 	include_directories: common_inc,
@@ -80,3 +88,10 @@ configure_file(
 	configuration: broker_service_conf,
 	install_dir: join_paths(dir_prefix, 'lib', 'systemd', 'system'),
 )
+
+rail_access_test = executable(
+	'test-rail-access',
+	'test-rail-access.c',
+	include_directories: common_inc,
+)
+test('rail-access', rail_access_test)
