@@ -331,6 +331,17 @@ allowed-groups=RemoteApp-Reports
 - `web-groups` controls admission to the browser portal independently of the
   workspace feed and native RDP. If absent, any authenticated non-root NSS
   account may use the portal.
+  The broker authenticates with PAM (including the account check) **before**
+  evaluating the web group rule, so Winbind can refresh a stale AD token.
+  A valid password alone is not sufficient. If the group is visible in AD
+  but absent from `id 'DOMAIN\user'`, verify the group is security-enabled and
+  check Winbind membership (e.g. `wbinfo -r 'DOMAIN\user'`). The broker journal
+  distinguishes a successful PAM check followed by a policy denial.
+  Deutsch: Zuerst erfolgt die PAM-Anmeldung, danach die NSS-Gruppenprüfung.
+  Die AD-Gruppe muss eine Sicherheitsgruppe sein; Winbind kann Mitgliedschaften
+  zwischenspeichern. Das Broker-Journal meldet eine Ablehnung nach erfolgreicher
+  Anmeldung getrennt vom PAM-Fehler. Bei gleichnamigen lokalen und AD-Konten
+  den eindeutigen NSS-Namen (z. B. `DOMÄNE\benutzer`) verwenden.
 - `[app-group]` maps a logical application group alias to an NSS group list.
   `group` on an app inherits it; an additional `allowed-groups` list restricts
   it further (AND). Within each list the entries are alternatives (OR),
