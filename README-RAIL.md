@@ -294,6 +294,77 @@ Optionen: `weston-rail-broker --help` (Port, Zertifikat, Weston-Pfad,
 Leerlaufzeit). Für Tests ohne Broker funktioniert der direkte Start von
 Weston wie oben weiterhin.
 
+## Gruppenrechte / group access policy
+
+Die Anmeldung bleibt bei PAM; AD- und lokale Gruppen werden über die
+NSS-Schnittstelle des Sitzungshosts geprüft (`getent group NAME`, `id USER`).
+Ausschließlich die tatsächlichen NSS-Kontonamen verwenden. Alle Dienste müssen
+dieselbe root-eigene, für Benutzer nicht schreibbare Konfigurationsdatei
+verwenden (Standard `/etc/weston-rail/apps.conf`). Beispiel:
+
+```ini
+[access]
+web-groups=RemoteApp-Web
+app-policy=required
+
+[app-group]
+name=office
+allowed-groups=RemoteApp-Office, RemoteApp-Support
+
+[app-group]
+name=finance
+allowed-groups=RemoteApp-Finance
+
+[app]
+name=writer
+command=/usr/bin/libreoffice --writer
+group=office
+client-arguments=false
+
+[app]
+name=reports
+command=/usr/local/bin/reports
+group=finance
+allowed-groups=RemoteApp-Reports
+```
+
+- `web-groups` controls admission to the browser portal independently of the
+  workspace feed and native RDP. If absent, any authenticated non-root NSS
+  account may use the portal.
+- `[app-group]` maps a logical application group alias to an NSS group list.
+  `group` on an app inherits it; an additional `allowed-groups` list restricts
+  it further (AND). Within each list the entries are alternatives (OR),
+  including primary/supplementary memberships as exposed by NSS.
+- An explicit `*` (alone) permits all authenticated non-root accounts; an
+  empty list denies everyone. Unknown group names in a rule deny access even
+  if another name matches. Duplicate aliases (case insensitive), missing group
+  references and malformed policy are rejected.
+- `app-policy=required`, an application group, or explicit app rights activates
+  deny-by-default for unassigned apps. An ungrouped app can have explicit
+  `allowed-groups`. Without app policy directives, existing publications remain
+  accessible to authenticated accounts. With policy active, RAIL requires aliases,
+  not executable paths. The optional WSL-style desktop application inventory
+  channel is suppressed under application policy; use the authenticated feed.
+  Previously cached shortcuts do not grant launch rights. The test override is
+  disabled in broker-managed sessions.
+- All new web requests (login, list, icon, WebSocket and broker CONNECT), the
+  authenticated workspace feed and native RAIL launch check the applicable
+  rules. The feed uses HTTP Basic over TLS; `--http` requires an explicitly
+  loopback-bound listener and a TLS reverse proxy. The workspace is not gated by
+  `web-groups`; native RDP authentication still takes place on connection.
+- Validate the configuration using
+  `sudo weston-rail-access --validate /etc/weston-rail/apps.conf`
+  and verify the updated running broker with `sudo weston-rail-access --ready`.
+  Update all three components before activating rights; log off old Weston
+  sessions. Revocation affects new accesses subject to NSS caching, not already
+  running applications. This is not OS-level confinement; do not allow
+  arbitrary commands or shell-capable apps for untrusted users.
+- Die Windows-Client-Kompatibilität mit der HTTPS-Basic-Anmeldung und die
+  verschachtelten AD-Gruppen müssen auf der Zielinstallation geprüft werden.
+
+Regression test: `meson test -C build rail-access` (use the actual build directory).
+The standalone tests also work with current NSS groups without an AD server.
+
 ## Arbeitsbereich: Programme im Startmenü und in der Windows App
 
 `weston-rail-feed` stellt die veröffentlichten Programme aus
@@ -326,8 +397,9 @@ Wichtig:
 - **Hinter einem Reverse Proxy** (Caddy, nginx) mit Let's-Encrypt-Zertifikat
   spricht der Feed nur HTTP auf localhost, TLS macht der Proxy (siehe
   „Feed hinter Caddy“).
-- Der Feed braucht keine Anmeldung, er listet nur die veröffentlichten
-  Programme. Angemeldet wird beim Start eines Programms (NLA am Broker).
+- Der Feed verlangt HTTPS-Basic-Anmeldung über den Broker (PAM) und filtert die
+  Liste, RDP-Dateien und Symbole anhand der Anwendungsrechte. Beim Start eines
+  Programms erfolgt weiterhin die RDP-Anmeldung (NLA).
 - Einstellungen im Abschnitt `[workspace]` der `apps.conf`: `name`
   (angezeigter Name), `address` (Server für die Verbindung, Standard: der Name,
   unter dem der Feed abgerufen wurde), `authentication-level`, zusätzliche
