@@ -17,8 +17,57 @@ static bool load(const char *text, struct ra_policy *p)
 	return ok;
 }
 
+/* Model an AD/NSS token which is stale before PAM and refreshed by a
+ * successful authentication. Also verify that neither a bad password nor a
+ * valid password without the required group can bypass authorization.
+ */
+static bool password_ok, refresh_membership, member_after_pam;
+static unsigned auth_calls, policy_calls;
+static bool mock_authenticate(const char *user, const char *password, const char *rhost)
+{
+	assert(!strcmp(user, "testuser"));
+	assert(!strcmp(password, "password"));
+	assert(!rhost);
+	auth_calls++;
+	if (password_ok && refresh_membership)
+		member_after_pam = true;
+	return password_ok;
+}
+static bool mock_authorize(const char *user)
+{
+	assert(!strcmp(user, "testuser"));
+	assert(auth_calls == 1); /* authorization must run after authentication */
+	policy_calls++;
+	return member_after_pam;
+}
+static void test_login(void)
+{
+	password_ok = true;
+	refresh_membership = true;
+	member_after_pam = false;
+	auth_calls = policy_calls = 0;
+	assert(ra_login_check("testuser", "password", NULL, mock_authenticate, mock_authorize) == RA_LOGIN_OK);
+	assert(auth_calls == 1 && policy_calls == 1);
+
+	password_ok = false;
+	auth_calls = policy_calls = 0;
+	assert(ra_login_check("testuser", "password", NULL, mock_authenticate, mock_authorize) == RA_LOGIN_AUTH_FAILED);
+	assert(auth_calls == 1 && policy_calls == 0);
+
+	password_ok = true;
+	refresh_membership = member_after_pam = false;
+	auth_calls = policy_calls = 0;
+	assert(ra_login_check("testuser", "password", NULL, mock_authenticate, mock_authorize) == RA_LOGIN_ACCESS_DENIED);
+	assert(auth_calls == 1 && policy_calls == 1);
+
+	auth_calls = policy_calls = 0;
+	assert(ra_login_check("testuser", "password", NULL, mock_authenticate, NULL) == RA_LOGIN_OK);
+	assert(auth_calls == 1 && policy_calls == 0);
+}
+
 int main(void)
 {
+	test_login();
 	struct ra_policy p;
 	gid_t gid = getgid();
 	struct group *gr = getgrgid(gid);

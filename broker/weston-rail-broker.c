@@ -427,6 +427,12 @@ web_access(const char *user, const char *name, char *command, size_t size)
 	return ok;
 }
 
+static bool
+web_login_access(const char *user)
+{
+	return web_access(user, NULL, NULL, 0);
+}
+
 /* split a command line like the shell would, without a shell */
 static char **
 split_command(const char *cmd)
@@ -1728,12 +1734,18 @@ admin_thread(void *data)
 				bool complete = password && strchr(password, '\n');
 				if (password)
 					password[strcspn(password, "\r\n")] = '\0';
-				if (valid_admin_username(user) && complete && *password &&
-				    (!web || web_access(user, NULL, NULL, 0)) &&
-				    pam_check(user, password, rhost[0] ? rhost : NULL))
+				enum ra_login_result result = RA_LOGIN_AUTH_FAILED;
+				if (valid_admin_username(user) && complete && *password)
+					result = ra_login_check(user, password, rhost[0] ? rhost : NULL,
+								pam_check, web ? web_login_access : NULL);
+				if (result == RA_LOGIN_OK)
 					admin_reply(fd, "OK\n");
-				else
+				else {
+					if (result == RA_LOGIN_ACCESS_DENIED)
+						logmsg("Web login of '%s' refused after successful PAM authentication: "
+						       "NSS identity or web-groups policy denied access", user);
 					admin_reply(fd, "ERR login refused\n");
+				}
 				if (password)
 					memset(password, 0, strlen(password));
 			}

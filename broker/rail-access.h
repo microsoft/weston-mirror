@@ -216,6 +216,28 @@ static inline bool ra_identity(const char *user, uid_t uid, struct ra_identity *
 	id->gids = gids; id->count = n;
 	return true;
 }
+/* Authenticate first: Winbind may refresh a cached AD access token during
+ * PAM authentication. Checking the NSS groups before PAM can otherwise
+ * prevent a newly added member from ever logging in to refresh the token.
+ * The optional authorization callback must still succeed before admission.
+ */
+enum ra_login_result {
+	RA_LOGIN_AUTH_FAILED,
+	RA_LOGIN_ACCESS_DENIED,
+	RA_LOGIN_OK
+};
+static inline enum ra_login_result
+ra_login_check(const char *user, const char *password, const char *rhost,
+	       bool (*authenticate)(const char *, const char *, const char *),
+	       bool (*authorize)(const char *))
+{
+	if (!authenticate(user, password, rhost))
+		return RA_LOGIN_AUTH_FAILED;
+	if (authorize && !authorize(user))
+		return RA_LOGIN_ACCESS_DENIED;
+	return RA_LOGIN_OK;
+}
+
 static inline bool ra_web(const struct ra_policy *p, const struct ra_identity *id)
 {
 	return !p->web_set || ra_match(p->web_groups, id->gids, id->count, false);
