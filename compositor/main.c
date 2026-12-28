@@ -53,6 +53,7 @@
 #include "shared/string-helpers.h"
 #include "git-version.h"
 #include <libweston/version.h>
+#include <libweston-desktop/libweston-desktop.h>
 #include "weston.h"
 
 #include <libweston/backend-drm.h>
@@ -3432,9 +3433,56 @@ struct wet_autolaunch {
 	struct weston_compositor *compositor;
 	const char *command;
 	bool done;
+	struct weston_process proc;
+	struct wl_event_source *timer;
+	int idle;
+	int exit_code;
 };
 
 static struct wet_autolaunch autolaunch_state;
+
+/*
+ * Das Programm ist beendet. Manche Starter kehren sofort zurueck und
+ * lassen das eigentliche Programm weiterlaufen: erst wenn auch kein
+ * Fenster mehr da ist, endet die Sitzung (sonst bliebe sie schwarz).
+ */
+static int
+wet_autolaunch_check(void *data)
+{
+	struct wet_autolaunch *al = data;
+	struct weston_view *view;
+	bool window = false;
+
+	wl_list_for_each(view, &al->compositor->view_list, link)
+		if (weston_surface_is_desktop_surface(view->surface))
+			window = true;
+
+	al->idle = window ? 0 : al->idle + 1;
+	/* mit Fehler beendet: da kommt nichts mehr nach */
+	if (al->idle >= (al->exit_code ? 2 : 10)) {
+		weston_log("autolaunch: no window left, ending the session\n");
+		weston_compositor_exit_with_code(al->compositor, EXIT_SUCCESS);
+		return 1;
+	}
+	wl_event_source_timer_update(al->timer, 500);
+	return 1;
+}
+
+static void
+wet_autolaunch_exited(struct weston_process *process, int status)
+{
+	struct wet_autolaunch *al = container_of(process, struct wet_autolaunch, proc);
+
+	al->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) :
+			WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+	/* weston-rail-web liest diese Zeile */
+	weston_log("autolaunch: exited with status %d\n", al->exit_code);
+	al->timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(al->compositor->wl_display),
+		wet_autolaunch_check, al);
+	if (al->timer)
+		wl_event_source_timer_update(al->timer, 500);
+}
 
 static void
 wet_autolaunch_on_seat(struct wl_listener *listener, void *data)
@@ -3446,8 +3494,15 @@ wet_autolaunch_on_seat(struct wl_listener *listener, void *data)
 		return;
 	al->done = true;
 	weston_log("autolaunch: %s\n", al->command);
-	if (!weston_client_start_command(al->compositor, al->command))
-		weston_log("autolaunch failed\n");
+	{
+		char **argv = split_command(al->command);
+
+		if (!argv || !client_launch_argv(al->compositor, &al->proc,
+						 al->command, argv,
+						 wet_autolaunch_exited))
+			weston_log("autolaunch failed\n");
+		free_argv(argv);
+	}
 }
 
 WL_EXPORT int
