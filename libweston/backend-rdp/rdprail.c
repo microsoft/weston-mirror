@@ -3225,17 +3225,20 @@ static void
 disp_monitor_layout_change_callback(bool freeOnly, void *dataIn)
 {
 	struct disp_schedule_monitor_layout_change_data *data = wl_container_of(dataIn, data, _base);
-	DispServerContext *context = data->context;
-	freerdp_peer *client = (freerdp_peer *)context->custom;
-	RdpPeerContext *peerCtx = (RdpPeerContext *)client->context;
-	struct rdp_backend *b = peerCtx->rdpBackend;
+	freerdp_peer *client;
+	RdpPeerContext *peerCtx;
+	struct rdp_backend *b;
 	RDPGFX_RESET_GRAPHICS_PDU reset_graphics = {};
 	MONITOR_DEF *reset_monitor_def = NULL;
 
-	assert_compositor_thread(b);
-
+	/* data->context is already freed when the peer goes away */
 	if (freeOnly)
 		goto out;
+
+	client = (freerdp_peer *)data->context->custom;
+	peerCtx = (RdpPeerContext *)client->context;
+	b = peerCtx->rdpBackend;
+	assert_compositor_thread(b);
 
 	/* Skip reset graphics on failure */
 	if (!handle_adjust_monitor_layout(client, data->count, data->monitors))
