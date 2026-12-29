@@ -2514,6 +2514,11 @@ set_maximized_position(struct desktop_shell *shell,
 	pixman_rectangle32_t area;
 	struct weston_geometry geometry;
 
+	/* the output may be gone since the window was maximized */
+	if (!shsurf->output &&
+	    !wl_list_empty(&shell->compositor->output_list))
+		shell_surface_set_output(shsurf, NULL);
+
 	get_output_work_area(shell, shsurf->output, &area);
 	geometry = weston_desktop_surface_get_geometry(shsurf->desktop_surface);
 
@@ -2694,6 +2699,7 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
 	} else if (shsurf->state.maximized) {
 		set_maximized_position(shell, shsurf);
 		surface->output = shsurf->output;
+		weston_view_set_output(shsurf->view, shsurf->output);
 	} else if (shsurf->snapped.is_snapped) {
 		weston_view_set_position(shsurf->view, shsurf->snapped.x, shsurf->snapped.y);
 	} else {

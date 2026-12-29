@@ -1213,14 +1213,21 @@ weston_surface_update_output_mask(struct weston_surface *es, uint32_t mask)
 }
 
 static void
+weston_view_assign_output(struct weston_view *ev);
+
+static void
 notify_view_output_destroy(struct wl_listener *listener, void *data)
 {
 	struct weston_view *view =
 		container_of(listener,
 		     struct weston_view, output_destroy_listener);
 
-	view->output = NULL;
-	view->output_destroy_listener.notify = NULL;
+	/* weston_compositor_remove_output() reassigns only the views in
+	 * view_list whose output_mask has this output. Any other view that
+	 * still points here (minimized, or outside of every output) needs the
+	 * same, or its surface keeps the freed output, and for a minimized
+	 * one a mask bit that the next output with this id will match. */
+	weston_view_assign_output(view);
 }
 
 /** Set the primary output of the view
