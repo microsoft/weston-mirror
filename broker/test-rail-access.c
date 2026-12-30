@@ -1,6 +1,7 @@
 /* Policy tests independent of FreeRDP/PAM. Use the runner's primary group. */
 #include "config.h"
 #include "rail-access.h"
+#include "rail-throttle.h"
 #include <assert.h>
 
 static bool load(const char *text, struct ra_policy *p)
@@ -65,8 +66,50 @@ static void test_login(void)
 	assert(auth_calls == 1 && policy_calls == 0);
 }
 
+static void test_throttle(void)
+{
+	static struct rt_table t;
+	char name[32];
+	time_t now = 1000;
+
+	for (int i = 0; i < RT_USER_FAILS; i++) {
+		assert(!rt_blocked(&t, "anna", "10.0.0.1", now));
+		rt_result(&t, "anna", "10.0.0.1", false, now);
+	}
+	assert(rt_blocked(&t, "Anna", "10.0.0.1", now));
+	assert(!rt_blocked(&t, "anna", "10.0.0.2", now));	/* elsewhere */
+	assert(!rt_blocked(&t, "bert", "10.0.0.1", now));
+	assert(rt_blocked(&t, "anna", "10.0.0.1", now + RT_SECONDS - 1));
+	assert(!rt_blocked(&t, "anna", "10.0.0.1", now + RT_SECONDS));
+
+	/* a correct password clears the user name, old failures expire */
+	rt_result(&t, "carl", NULL, false, now);
+	rt_result(&t, "carl", NULL, true, now);
+	for (int i = 0; i < RT_USER_FAILS - 1; i++) rt_result(&t, "carl", NULL, false, now);
+	assert(!rt_blocked(&t, "carl", NULL, now));
+	rt_result(&t, "carl", NULL, false, now + RT_SECONDS);
+	assert(!rt_blocked(&t, "carl", NULL, now + RT_SECONDS));
+
+	/* many names from one address; more names than entries */
+	now += 10000;
+	for (int i = 0; i < RT_ADDR_FAILS; i++) {
+		assert(!rt_blocked(&t, "new", "10.0.0.3", now));
+		snprintf(name, sizeof name, "user%d", i);
+		rt_result(&t, name, "10.0.0.3", false, now);
+		rt_result(&t, "own", "10.0.0.3", true, now);
+	}
+	assert(rt_blocked(&t, "new", "10.0.0.3", now) && !rt_blocked(&t, "new", NULL, now));
+	for (int i = 0; i < 3 * RT_ENTRIES; i++) {
+		snprintf(name, sizeof name, "user%d", i);
+		rt_result(&t, name, NULL, false, now + 1);
+	}
+	for (int i = 0; i < RT_USER_FAILS; i++) rt_result(&t, "late", NULL, false, now + 2);
+	assert(rt_blocked(&t, "late", NULL, now + 2));
+}
+
 int main(void)
 {
+	test_throttle();
 	test_login();
 	struct ra_policy p;
 	gid_t gid = getgid();

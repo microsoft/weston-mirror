@@ -1017,7 +1017,7 @@ ends_with_ci(const char *s, const char *suffix)
 /* Basic credentials are accepted only on TLS or a loopback proxy.
  * Authentication stays in the root-only broker, not a second PAM stack. */
 static bool
-feed_auth(const char *header, char user[64])
+feed_auth(const char *header, const char *client, char user[64])
 {
 	unsigned char decoded[4096] = {0};
 	char request[4096], answer[16], *password;
@@ -1043,7 +1043,8 @@ feed_auth(const char *header, char user[64])
 	*password++ = 0;
 	if (!*decoded || !*password ||
 	    !ra_copy(user, 64, (const char *)decoded)) goto done;
-	len = snprintf(request, sizeof request, "AUTH %s\n%s\n", user, password);
+	len = snprintf(request, sizeof request, "AUTH %s\n%s\nrhost=%s\n", user, password,
+		       client);
 	if (len < 0 || len >= (int)sizeof request) goto done;
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) goto done;
@@ -1071,9 +1072,13 @@ handle(struct conn *ssl, const char *rhost)
 	char req[8192], method[16], path[2048], host[256] = "";
 	int n, total = 0;
 	char *line, *save = NULL, *q, *authorization = NULL;
+	char client[INET6_ADDRSTRLEN];
 	char user[64];
 	struct workspace ws;
 	bool head;
+
+	/* IPv4 clients on the dual-stack socket */
+	snprintf(client, sizeof client, "%s", !strncmp(rhost, "::ffff:", 7) ? rhost + 7 : rhost);
 
 	/* read the request header */
 	while (total < (int)sizeof req - 1) {
@@ -1097,6 +1102,12 @@ handle(struct conn *ssl, const char *rhost)
 			if (!strncasecmp(line, "Authorization:", 14)) {
 				if (authorization) { respond(ssl, false, 400, "text/plain", NULL, 0, NULL); return; }
 				authorization = trim(line + 14);
+			} else if (cfg.plain_http && !strncasecmp(line, "X-Forwarded-For:", 16)) {
+				/* the last address is the one our proxy saw */
+				const char *last = strrchr(line, ',');
+
+				snprintf(client, sizeof client, "%s",
+					 trim((char *)(last ? last + 1 : line + 16)));
 			} else if (!strncasecmp(line, "Host:", 5))
 				snprintf(host, sizeof host, "%s", trim(line + 5));
 			else if (!strncasecmp(line, "X-Forwarded-Host:", 17))
@@ -1123,7 +1134,7 @@ handle(struct conn *ssl, const char *rhost)
 	if (cfg.verbose)
 		logmsg("%s %s %s", rhost, method, path);
 
-	if (!feed_auth(authorization, user)) {
+	if (!feed_auth(authorization, client, user)) {
 		respond(ssl, head, 401, "text/plain", NULL, 0,
 			"WWW-Authenticate: Basic realm=\"RemoteApp\"\r\n");
 		return;

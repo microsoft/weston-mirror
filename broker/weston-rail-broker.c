@@ -59,6 +59,7 @@
 
 #include <security/pam_appl.h>
 #include "rail-access.h"
+#include "rail-throttle.h"
 
 #include <freerdp/freerdp.h>
 #include <freerdp/peer.h>
@@ -251,6 +252,31 @@ pam_conv_cb(int num, const struct pam_message **msg, struct pam_response **resp,
 	return PAM_SUCCESS;
 }
 
+/* every password check of the broker (RDP, browser, workspace feed) */
+static struct rt_table throttle;
+static pthread_mutex_t throttle_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static time_t
+throttle_now(void)
+{
+	struct timespec ts;
+
+	/* not affected when the clock is set */
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	return ts.tv_sec;
+}
+
+static bool
+login_blocked(const char *user, const char *rhost)
+{
+	bool blocked;
+
+	pthread_mutex_lock(&throttle_lock);
+	blocked = rt_blocked(&throttle, user, rhost, throttle_now());
+	pthread_mutex_unlock(&throttle_lock);
+	return blocked;
+}
+
 static bool
 pam_check(const char *user, const char *password, const char *rhost)
 {
@@ -258,6 +284,12 @@ pam_check(const char *user, const char *password, const char *rhost)
 	struct pam_conv conv = { pam_conv_cb, &creds };
 	pam_handle_t *pamh = NULL;
 	int rc;
+
+	if (login_blocked(user, rhost)) {
+		logmsg("login of '%s' from %s refused: too many wrong passwords", user,
+		       rhost ? rhost : "?");
+		return false;
+	}
 
 	rc = pam_start(BROKER_PAM_SERVICE, user, &conv, &pamh);
 	if (rc != PAM_SUCCESS) {
@@ -267,6 +299,13 @@ pam_check(const char *user, const char *password, const char *rhost)
 	if (rhost)
 		pam_set_item(pamh, PAM_RHOST, rhost);
 	rc = pam_authenticate(pamh, PAM_DISALLOW_NULL_AUTHTOK);
+	/* only a wrong password or name counts, not a failing PAM module */
+	if (rc == PAM_SUCCESS || rc == PAM_AUTH_ERR || rc == PAM_USER_UNKNOWN ||
+	    rc == PAM_MAXTRIES) {
+		pthread_mutex_lock(&throttle_lock);
+		rt_result(&throttle, user, rhost, rc == PAM_SUCCESS, throttle_now());
+		pthread_mutex_unlock(&throttle_lock);
+	}
 	if (rc == PAM_SUCCESS)
 		rc = pam_acct_mgmt(pamh, PAM_DISALLOW_NULL_AUTHTOK);
 	if (rc != PAM_SUCCESS)
@@ -1731,7 +1770,19 @@ admin_thread(void *data)
 				char rhost[64] = "";
 				const char *user = line + (web ? 8 : 5);
 
+				/* optional third line "rhost=ADDRESS": the client
+				 * behind the web service or feed */
 				bool complete = password && strchr(password, '\n');
+				if (complete) {
+					char *extra = strchr(password, '\n') + 1;
+					struct in6_addr any;
+
+					extra[strcspn(extra, "\r\n")] = '\0';
+					if (!strncmp(extra, "rhost=", 6) &&
+					    (inet_pton(AF_INET, extra + 6, &any) == 1 ||
+					     inet_pton(AF_INET6, extra + 6, &any) == 1))
+						snprintf(rhost, sizeof rhost, "%s", extra + 6);
+				}
 				if (password)
 					password[strcspn(password, "\r\n")] = '\0';
 				enum ra_login_result result = RA_LOGIN_AUTH_FAILED;
@@ -1744,7 +1795,9 @@ admin_thread(void *data)
 					if (result == RA_LOGIN_ACCESS_DENIED)
 						logmsg("Web login of '%s' refused after successful PAM authentication: "
 						       "NSS identity or web-groups policy denied access", user);
-					admin_reply(fd, "ERR login refused\n");
+					admin_reply(fd, result == RA_LOGIN_AUTH_FAILED &&
+						    login_blocked(user, rhost[0] ? rhost : NULL) ?
+						    "ERR too many attempts\n" : "ERR login refused\n");
 				}
 				if (password)
 					memset(password, 0, strlen(password));

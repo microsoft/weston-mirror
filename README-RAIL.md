@@ -363,6 +363,14 @@ allowed-groups=RemoteApp-Reports
   rules. The feed uses HTTP Basic over TLS; `--http` requires an explicitly
   loopback-bound listener and a TLS reverse proxy. The workspace is not gated by
   `web-groups`; native RDP authentication still takes place on connection.
+- Password guessing: every password check of the broker (browser, feed, RDP
+  without NLA) is refused for 5 minutes after 5 wrong passwords per user name
+  and client address, or 30 per address. The counters are in memory; restarting
+  the broker clears them. Wrong passwords rejected by NLA itself never reach
+  PAM and are not counted; use the AD lockout policy for these.
+  Deutsch: Nach 5 falschen Kennwörtern je Benutzername und Adresse (30 je
+  Adresse) lehnt der Broker 5 Minuten lang ab. Was NLA selbst abweist, zählt
+  nicht mit; dafür die Kontosperrungsrichtlinie der Domäne verwenden.
 - Validate the configuration using
   `sudo weston-rail-access --validate /etc/weston-rail/apps.conf`
   and verify the updated running broker with `sudo weston-rail-access --ready`.
@@ -460,6 +468,23 @@ sudo systemctl edit weston-rail-broker
 die ganze Zuweisung in Anführungszeichen setzen: `Environment="…"`, sonst
 ignoriert systemd alles nach dem ersten Leerzeichen.)
 
+**Caddy auf einem anderen Rechner** (z. B. auf der Firewall): Seit der Feed
+Kennwörter annimmt, geht `--http` nur noch mit `127.0.0.1` oder `::1`; mit
+einer anderen Adresse startet er nicht. Den Feed dann mit eigenem TLS laufen
+lassen (ohne `--http`, z. B. `FEED_ARGS=--port=8443`) und Caddy darauf leiten:
+
+```
+desktop.example.org {
+	reverse_proxy /RDWeb/* https://10.10.10.244:8443 {
+		transport http {
+			tls_insecure_skip_verify
+		}
+	}
+}
+```
+
+Für die Kennwortbremse zählt dabei Caddy als eine einzige Adresse.
+
 ### .rdp-Dateien signieren (optional)
 
 Ohne Signatur zeigt Windows beim Start „Unbekannter Herausgeber“ und schaltet
@@ -474,7 +499,7 @@ Broker. Ohne diese Optionen bleiben die Dateien unsigniert:
 ```bash
 sudo systemctl edit weston-rail-feed
 #   [Service]
-#   Environment="FEED_ARGS=--http --listen=10.10.10.244 --port=8080 --sign-cert=/pfad/fullchain.pem --sign-key=/pfad/key.pem"
+#   Environment="FEED_ARGS=--http --listen=127.0.0.1 --port=8080 --sign-cert=/pfad/fullchain.pem --sign-key=/pfad/key.pem"
 sudo systemctl restart weston-rail-feed
 ```
 
