@@ -174,8 +174,9 @@ sudo weston-rail-sessions --logoff lars   # Session beenden (Weston und seine Pr
 Übergabe ohne Umleitung für Clients, die der RDP-Umleitung nicht folgen
 (z. B. `guacd`): `CONNECT <user> [<uid>]` startet die Session und öffnet
 einen einmaligen Port auf 127.0.0.1, der in der Antwort steht (`PORT <n>`).
-Die erste Verbindung dorthin wird an die Session übergeben, danach ist der
-Port zu. Mit `<uid>` darf nur dieser lokale Benutzer verbinden. Der Aufrufer
+Verbinden dürfen nur Prozesse dieses Benutzers und root, mit `<uid>` statt des
+Benutzers das genannte Konto; andere weist der Broker ab und wartet weiter. Die
+erste zulässige Verbindung geht an die Session, danach ist der Port zu. Der Aufrufer
 muss den Benutzer vorher selbst authentifiziert haben – die
 Verwaltungsschnittstelle ist root vorbehalten.
 

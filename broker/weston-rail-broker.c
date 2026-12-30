@@ -1601,9 +1601,10 @@ admin_logoff(int fd, char *user)
  *
  * "CONNECT <user> [<uid>]" at the admin socket starts the user's session
  * if needed and opens a one-time listener on 127.0.0.1. The first
- * connection within 60 s is handed to that session, then the listener is
- * closed. With <uid> only that local user may connect (e.g. the uid guacd
- * runs as); without it any local process may, so the port is the secret.
+ * permitted connection within 60 s is handed to that session, then the
+ * listener is closed. Permitted are processes of that user (weston-rail-web
+ * runs guacd so) and of root, or of <uid> instead of the user if given.
+ * Connections of others are closed, and the listener keeps waiting.
  * The caller must already have authenticated the user - the admin socket
  * is root only.
  */
@@ -1615,37 +1616,86 @@ struct oneshot {
 	enum session_kind kind;
 	int fd;
 	uid_t allow_uid;
-	bool restrict_uid;
 };
+
+/* Owner of the process at the other end of a loopback connection. TCP has
+ * no SO_PEERCRED; the kernel lists the peer's own socket with its uid. */
+static bool
+loopback_peer_uid(int fd, uid_t *uid)
+{
+	struct sockaddr_in peer, self;
+	socklen_t pl = sizeof peer, sl = sizeof self;
+	char want[32], line[512];
+	bool found = false;
+	FILE *f;
+
+	if (getpeername(fd, (struct sockaddr *)&peer, &pl) < 0 ||
+	    getsockname(fd, (struct sockaddr *)&self, &sl) < 0 ||
+	    peer.sin_family != AF_INET || self.sin_family != AF_INET)
+		return false;
+	/* as seen from the peer: its address first, then ours */
+	snprintf(want, sizeof want, "%08X:%04X %08X:%04X",
+		 (unsigned)peer.sin_addr.s_addr, (unsigned)ntohs(peer.sin_port),
+		 (unsigned)self.sin_addr.s_addr, (unsigned)ntohs(self.sin_port));
+	f = fopen("/proc/net/tcp", "re");
+	if (!f)
+		return false;
+	while (!found && fgets(line, sizeof line, f)) {
+		char pair[32];
+		unsigned state, owner;
+		unsigned long inode;
+
+		if (sscanf(line, " %*[^:]: %27c %x %*s %*s %*s %u %*s %lu",
+			   pair, &state, &owner, &inode) != 4 ||
+		    strncmp(pair, want, 27) != 0)
+			continue;
+		/* a socket already closed by its process shows uid 0, inode 0 */
+		if (state != 1 /* ESTABLISHED */ || inode == 0)
+			break;
+		*uid = (uid_t)owner;
+		found = true;
+	}
+	fclose(f);
+	return found;
+}
 
 static void *
 oneshot_thread(void *data)
 {
 	struct oneshot *o = data;
 	struct pollfd pfd = { .fd = o->fd, .events = POLLIN };
+	struct timespec now, end;
 	char ctl[108];
 	int conn = -1;
 
-	if (poll(&pfd, 1, 60 * 1000) > 0)
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	end.tv_sec += 60;
+	while (conn < 0) {
+		uid_t uid = (uid_t)-1;
+		bool known;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec >= end.tv_sec)
+			break;
+		if (poll(&pfd, 1, (int)(end.tv_sec - now.tv_sec) * 1000) <= 0)
+			continue;
 		conn = accept4(o->fd, NULL, NULL, SOCK_CLOEXEC);
+		if (conn < 0)
+			continue;
+		known = loopback_peer_uid(conn, &uid);
+		if (known && (uid == o->allow_uid || uid == 0))
+			break;
+		if (known)
+			logmsg("direct connection for %s: refused a process of uid %u",
+			       o->user, (unsigned)uid);
+		close(conn);
+		conn = -1;
+	}
 	close(o->fd);
 	if (conn < 0) {
 		logmsg("direct connection for %s: nobody connected", o->user);
 		free(o);
 		return NULL;
-	}
-	if (o->restrict_uid) {
-		struct ucred cred;
-		socklen_t cl = sizeof cred;
-
-		if (getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &cred, &cl) < 0 ||
-		    (cred.uid != o->allow_uid && cred.uid != 0)) {
-			logmsg("direct connection for %s refused (uid %u)", o->user,
-			       (unsigned)cred.uid);
-			close(conn);
-			free(o);
-			return NULL;
-		}
 	}
 	if ((o->kind != SESSION_WEB || web_access(o->user, o->app, o->app_command, sizeof o->app_command)) &&
 	    session_get_kind(o->user, o->kind, o->app, o->app_command, o->shell, ctl) &&
@@ -1656,6 +1706,18 @@ oneshot_thread(void *data)
 	close(conn);
 	free(o);
 	return NULL;
+}
+
+static bool
+user_ids(const char *user, uid_t *uid)
+{
+	struct passwd pwbuf, *pw = NULL;
+	char buf[4096];
+
+	if (getpwnam_r(user, &pwbuf, buf, sizeof buf, &pw) != 0 || !pw)
+		return false;
+	*uid = pw->pw_uid;
+	return true;
 }
 
 static void
@@ -1703,6 +1765,11 @@ admin_connect(int fd, char *args)
 		}
 	}
 
+	if (!restrict_uid && !user_ids(user, &allow_uid)) {
+		admin_reply(fd, "ERR no such user\n");
+		return;
+	}
+
 	/* start the session now, so the client finds it right away */
 	if (!session_get_kind(user, kind, app, command, shell, ctl)) {
 		admin_reply(fd, "ERR no session for %s\n", user);
@@ -1713,7 +1780,7 @@ admin_connect(int fd, char *args)
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	addr.sin_port = 0;
 	if (lfd < 0 || bind(lfd, (struct sockaddr *)&addr, sizeof addr) < 0 ||
-	    listen(lfd, 1) < 0 || getsockname(lfd, (struct sockaddr *)&addr, &len) < 0) {
+	    listen(lfd, 16) < 0 || getsockname(lfd, (struct sockaddr *)&addr, &len) < 0) {
 		if (lfd >= 0)
 			close(lfd);
 		admin_reply(fd, "ERR cannot open a port\n");
@@ -1733,7 +1800,6 @@ admin_connect(int fd, char *args)
 	o->kind = kind;
 	o->fd = lfd;
 	o->allow_uid = allow_uid;
-	o->restrict_uid = restrict_uid;
 	if (pthread_create(&tid, NULL, oneshot_thread, o) != 0) {
 		close(lfd);
 		free(o);
