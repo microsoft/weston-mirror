@@ -2842,6 +2842,10 @@ desktop_surface_minimized_requested(struct weston_desktop_surface *desktop_surfa
 	struct weston_surface *surface =
 		weston_desktop_surface_get_surface(desktop_surface);
 
+	/* weston-rail-web: ohne Taskleiste kaeme das Fenster nie zurueck */
+	if (getenv("WESTON_RDP_WEB_SESSION"))
+		return;
+
 	 /* apply compositor's own minimization logic (hide) */
 	set_minimized(surface);
 }
