@@ -23,7 +23,7 @@ int main(int argc, char **argv)
 		if (ok) {
 			shutdown(fd, SHUT_WR);
 			ok = recv(fd, reply, sizeof reply, MSG_WAITALL) == 5 &&
-				!strcmp(reply, "OK 1\n");
+				!strcmp(reply, "OK 2\n");
 		}
 		close(fd);
 		if (!ok) fprintf(stderr, "Update and restart weston-rail-broker first.\n");
@@ -39,6 +39,10 @@ int main(int argc, char **argv)
 	}
 	if (p.web_set && !ra_match(p.web_groups, NULL, 0, true)) {
 		fprintf(stderr, "Unknown group in web-groups: %s\n", p.web_groups);
+		ok = false;
+	}
+	if (p.rdp_set && !ra_match(p.rdp_groups, NULL, 0, true)) {
+		fprintf(stderr, "Unknown group in rdp-groups: %s\n", p.rdp_groups);
 		ok = false;
 	}
 	for (size_t i = 0; i < p.ngroups; i++)

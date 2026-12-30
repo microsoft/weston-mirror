@@ -28,8 +28,8 @@ struct ra_policy {
 	struct ra_app *apps;
 	struct ra_group *groups;
 	size_t napps, ngroups;
-	char web_groups[RA_GROUPS];
-	bool web_set, app_policy, app_policy_set, access_set;
+	char web_groups[RA_GROUPS], rdp_groups[RA_GROUPS];
+	bool web_set, rdp_set, app_policy, app_policy_set, access_set;
 };
 
 static inline char *ra_trim(char *s)
@@ -147,6 +147,7 @@ static inline bool ra_load(const char *path, struct ra_policy *p)
 		*eq = 0; k = ra_trim(l); v = ra_trim(eq + 1);
 		if (section == ACCESS) {
 			if (!strcmp(k, "web-groups")) ok = ra_key(p->web_groups, sizeof p->web_groups, v, &p->web_set);
+			else if (!strcmp(k, "rdp-groups")) ok = ra_key(p->rdp_groups, sizeof p->rdp_groups, v, &p->rdp_set);
 			else if (!strcmp(k, "app-policy")) {
 				ok = !p->app_policy_set && !strcmp(v, "required");
 				p->app_policy_set = p->app_policy = true;
@@ -185,7 +186,8 @@ static inline bool ra_load(const char *path, struct ra_policy *p)
 			(!a->has_group || ra_find_group(p, a->group)) &&
 			(!a->has_groups || ra_syntax_list(a->groups));
 	}
-	ok = ok && (!p->web_set || ra_syntax_list(p->web_groups));
+	ok = ok && (!p->web_set || ra_syntax_list(p->web_groups)) &&
+		(!p->rdp_set || ra_syntax_list(p->rdp_groups));
 	if (!ok) ra_free(p);
 	return ok;
 }
@@ -241,6 +243,12 @@ ra_login_check(const char *user, const char *password, const char *rhost,
 static inline bool ra_web(const struct ra_policy *p, const struct ra_identity *id)
 {
 	return !p->web_set || ra_match(p->web_groups, id->gids, id->count, false);
+}
+/* RDP logon at the session host, like "Remote Desktop Users". Optional:
+ * without rdp-groups every valid account may log on. */
+static inline bool ra_rdp(const struct ra_policy *p, const struct ra_identity *id)
+{
+	return !p->rdp_set || ra_match(p->rdp_groups, id->gids, id->count, false);
 }
 static inline bool ra_allowed(const struct ra_policy *p, const struct ra_app *a, const struct ra_identity *id)
 {

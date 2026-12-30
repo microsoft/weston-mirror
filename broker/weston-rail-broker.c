@@ -466,6 +466,30 @@ web_access(const char *user, const char *name, char *command, size_t size)
 	return ok;
 }
 
+/* RDP logon: only checked when rdp-groups is set. An unreadable policy
+ * refuses, a missing file does not (nothing is published then). */
+static bool
+rdp_login_access(const char *user)
+{
+	struct ra_policy policy;
+	struct ra_identity identity;
+	bool ok;
+
+	if (access(ra_config(), F_OK) < 0 && errno == ENOENT)
+		return true;
+	if (!ra_load(ra_config(), &policy)) {
+		logmsg("%s is invalid (weston-rail-access --validate)", ra_config());
+		return false;
+	}
+	ok = !policy.rdp_set;
+	if (!ok && ra_identity(user, 0, &identity)) {
+		ok = ra_rdp(&policy, &identity);
+		free(identity.gids);
+	}
+	ra_free(&policy);
+	return ok;
+}
+
 static bool
 web_login_access(const char *user)
 {
@@ -1245,6 +1269,16 @@ auth_post_connect(freerdp_peer *peer)
 		logmsg("user %s authenticated from %s", user, ctx->rhost);
 	}
 
+	/* after PAM (Winbind may just have refreshed the groups), and here for
+	 * NLA too: only now can the client be told why */
+	if (!rdp_login_access(user)) {
+		logmsg("RDP logon of '%s' from %s refused: not in rdp-groups", user, ctx->rhost);
+		freerdp_set_error_info(peer->context->rdp, ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES);
+		freerdp_send_error_info(peer->context->rdp);
+		ctx->failed = true;
+		return FALSE;
+	}
+
 	{
 		struct login login = { 0 };
 		const char *cu = freerdp_settings_get_string(settings, FreeRDP_Username);
@@ -1803,7 +1837,7 @@ admin_thread(void *data)
 					memset(password, 0, strlen(password));
 			}
 			else if (!strcmp(line, "POLICY"))
-				admin_reply(fd, "OK 1\n");
+				admin_reply(fd, "OK 2\n");	/* 2: rdp-groups */
 			else if (!strncmp(line, "WEBAPPS ", 8)) {
 				const char *user = line + 8;
 				struct ra_policy policy;

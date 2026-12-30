@@ -145,6 +145,17 @@ int main(void)
 	assert(!load("[app]\nname=x\ncommand=/bin/true\n[app]\nname=X\ncommand=/bin/false\n", &p));
 	assert(!load("[access]\nweb-groups=*\nweb-groups=\n", &p));
 	assert(!load("[access]\nweb-groups=*,other\n", &p));
+	assert(!load("[access]\nrdp-groups=*,other\n", &p));
+
+	/* optional RDP logon rule, independent of the browser */
+	assert(load("[access]\nweb-groups=\n", &p) && ra_rdp(&p, &outsider));
+	ra_free(&p);
+	snprintf(config, sizeof config, "[access]\nrdp-groups=%s\n", group);
+	assert(load(config, &p) && !p.app_policy);
+	assert(ra_rdp(&p, &member) && !ra_rdp(&p, &outsider) && ra_web(&p, &outsider));
+	ra_free(&p);
+	assert(load("[access]\nrdp-groups=\n", &p) && !ra_rdp(&p, &member));
+	ra_free(&p);
 	assert(!load("[app-group]\nname=x\n", &p));
 	assert(!load("[access]\napp-policy=typo\n", &p));
 	assert(!ra_match("zzzz-nonexistent-rail-test-group", member.gids, member.count, false));

@@ -305,6 +305,7 @@ verwenden (Standard `/etc/weston-rail/apps.conf`). Beispiel:
 ```ini
 [access]
 web-groups=RemoteApp-Web
+rdp-groups=Remotedesktopbenutzer
 app-policy=required
 
 [app-group]
@@ -342,6 +343,13 @@ allowed-groups=RemoteApp-Reports
   zwischenspeichern. Das Broker-Journal meldet eine Ablehnung nach erfolgreicher
   Anmeldung getrennt vom PAM-Fehler. Bei gleichnamigen lokalen und AD-Konten
   den eindeutigen NSS-Namen (z. B. `DOMÄNE\benutzer`) verwenden.
+- `rdp-groups` (optional) limits the RDP logon at the session host, like
+  "Remote Desktop Users" in Windows. If absent, every valid account may log on
+  by RDP and gets a session, even if no program is assigned to it. The client
+  is told about missing privileges; the reason is in the broker journal.
+  It does not apply to the browser portal (`web-groups`) or the feed list.
+  Older brokers reject a file with this key: update first.
+  Deutsch: Ohne `rdp-groups` darf sich jedes gültige Konto per RDP anmelden.
 - `[app-group]` maps a logical application group alias to an NSS group list.
   `group` on an app inherits it; an additional `allowed-groups` list restricts
   it further (AND). Within each list the entries are alternatives (OR),
