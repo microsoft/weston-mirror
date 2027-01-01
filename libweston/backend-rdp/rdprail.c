@@ -1343,7 +1343,6 @@ rdp_rail_create_cursor(struct weston_surface *surface)
 {
 	struct weston_compositor *compositor = surface->compositor;
 	struct rdp_backend *b = to_rdp_backend(compositor);
-	RdpPeerContext *peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
 	struct weston_surface_rail_state *rail_state = surface->backend_state;
 
 	assert_compositor_thread(b);
@@ -1353,12 +1352,6 @@ rdp_rail_create_cursor(struct weston_surface *surface)
 	pixman_region32_init_rect(&rail_state->damage, 0, 0,
 				  surface->width_from_buffer,
 				  surface->height_from_buffer);
-
-	if (peer_ctx->cursorSurface)
-		rdp_debug_error(b,
-				"cursor surface already exists old %p vs new %p\n",
-				peer_ctx->cursorSurface, surface);
-	peer_ctx->cursorSurface = surface;
 
 	return 0;
 }
@@ -1415,6 +1408,7 @@ rdp_rail_update_cursor(struct weston_surface *surface)
 		POINTER_SYSTEM_UPDATE pointerSystem = {};
 
 		pointerSystem.type = SYSPTR_NULL;
+		peer_ctx->cursorSurface = surface;
 		update->BeginPaint(update->context);
 		update->pointer->PointerSystem(update->context,
 					       &pointerSystem);
@@ -1453,6 +1447,7 @@ rdp_rail_update_cursor(struct weston_surface *surface)
 		pointerUpdate.andMaskData = NULL;
 
 		rdp_debug_verbose(b, "CursorUpdate(width %d, height %d)\n", newPos.width, newPos.height);
+		peer_ctx->cursorSurface = surface;
 		update->BeginPaint(update->context);
 		update->pointer->PointerLarge(update->context, &pointerUpdate);
 		update->EndPaint(update->context);
@@ -1837,13 +1832,16 @@ rdp_rail_destroy_window(struct wl_listener *listener, void *data)
 	gfx_ctx = peer_ctx->rail_grfx_server_context;
 	update = b->rdp_peer->context->update;
 	if (rail_state->isCursor) {
-		pointerSystem.type = SYSPTR_NULL;
-		update->BeginPaint(update->context);
-		update->pointer->PointerSystem(update->context,
-					       &pointerSystem);
-		update->EndPaint(update->context);
-		if (peer_ctx->cursorSurface == surface)
+		/* All RAIL windows share the client pointer. A different
+		 * surface may already have supplied the current cursor. */
+		if (peer_ctx->cursorSurface == surface) {
 			peer_ctx->cursorSurface = NULL;
+			pointerSystem.type = SYSPTR_DEFAULT;
+			update->BeginPaint(update->context);
+			update->pointer->PointerSystem(update->context,
+						       &pointerSystem);
+			update->EndPaint(update->context);
+		}
 		rail_state->isCursor = false;
 	} else {
 		if (rail_state->isWindowCreated) {
